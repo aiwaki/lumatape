@@ -64,12 +64,66 @@ Use absolute paths for `-Engine`, `-Testcard`, `-Helper` and a new
 `-OutputDirectory`. Run it from the interactive Windows session with no other
 LumaTape process. DLLs belong beside the engine. It uses a private profile.
 
-The case measures 15 seconds of animation and six seconds with the source timer
-stopped, then checks filter off/on and source closure. It selects explicit Full
-CPU and a flat screen, leaves geometry unchanged, and saves no PNGs. Samples
-record current presentation FPS separately from newly presented capture frames,
-plus focus, visibility and intervening state events. There is no minimum FPS
-assertion: the 30 FPS cap does not promise 30 actual frames per second.
+Full CPU (`-Transfer compatibility`) is the default. Use `-Transfer gpu` to test
+GPU capture. The check fails if GPU capture is unavailable. To compare pacing,
+repeat the GPU run with `-GpuPacing timer` and a new output directory. Keep the
+same window dimensions and monitor.
+
+For a 30-second CPU check, run `Compare-CPU.exe` from the test archive.
+Both checks use the same helper binary. Its filename or the `--compare-cpu`
+or `--compare-gpu` flag selects the mode. Use the engine and test card from
+the same build.
+
+For a three-run comparison, quit LumaTape from the tray and run `Compare-GPU.exe`
+from the separate test archive. To build it yourself, run
+`go build -trimpath -o Compare-GPU.exe ./scripts/windows-control-smoke`
+in the repository root on Windows and put the EXE beside the portable build’s
+`engine` directory. Leave the test card in the foreground. The first
+run keeps the Windows capture interval, the second requests 1 ms and the third
+tests timer pacing separately. The program prints the location of the local
+`comparison.json` report. Share only this file. Raw logs can contain paths and
+window titles.
+
+Both checks request 240 test card draws per second. For the same workload in
+PowerShell add `-SourceFPS 240`. The script uses the regular timer by default.
+If the source runs slower than the display, this test cannot establish the
+maximum capture rate.
+
+`Paints` counts test card draws per second. `Fresh` counts new captured frames shown
+per second. `Presented` includes repeats. `WgcUs` is the minimum update interval read
+back from Windows in microseconds. A value of −1 means unavailable and −2 means
+the request failed. Identical readbacks cannot establish an interval effect.
+Evaluate motion on a physical display.
+
+```powershell
+$paths = @{
+  Engine = 'C:\LumaTape\lumatape-engine.exe'
+  Testcard = 'C:\LumaTape\lumatape-testcard.exe'
+  Helper = 'C:\LumaTape\windows-control-smoke.exe'
+}
+.\capture-health.ps1 @paths -Transfer gpu -OutputDirectory C:\LumaTape\gpu-default
+.\capture-health.ps1 @paths -Transfer gpu -GpuPacing timer -OutputDirectory C:\LumaTape\gpu-timer
+```
+
+The case measures 15 seconds of animation, six seconds with the source timer
+stopped, then six seconds of motion after the timer restarts. It checks filter
+off/on and source closure, uses a flat screen, preserves window geometry and
+saves no PNGs.
+
+`engine-smoke/capture-health-summary.json` reports testcard paints per second,
+presentation FPS and newly presented capture frames per second. It also reports
+the median of the short-window mean times for frame acquisition, texture release
+and buffer swap. Only measurement windows entirely within each phase count
+toward that phase's medians. With at least four complete gaps between fresh
+presentations in a two-second window, the summary also reports the median of
+window p95 values and the longest gap. Individual readings, focus and visibility are in
+`capture-health-samples.jsonl`.
+
+The helper checks the active backend and pacing. It rejects older engines
+that report a fixed CPU frame rate limit. Low rates
+alone do not fail the run. Windows timer requests cannot guarantee a redraw
+rate. The testcard counter measures successful GDI draws, including repaints
+requested by Windows.
 
 Some Windows versions keep sending identical WGC frames for a static window.
 `idle_reuse_exercised=false` means that run did not prove the idle reuse branch;

@@ -38,6 +38,9 @@ class DesktopPackageTests(unittest.TestCase):
             self.write('docs/' + name, b'Unqualified test fixture\n')
         self.write('docs/images/before-after.jpg', b'\xff\xd8\xffJPEG test fixture\n')
         self.write('docs/images/signal-strip.svg', b'<svg xmlns="http://www.w3.org/2000/svg"/>\n')
+        for panel in ['game', 'screen']:
+            for language in ['ru', 'en']:
+                self.write(f'docs/images/{panel}-{language}.png', f'{panel}-{language}'.encode())
         for name in ['amber-crt.lumatape.glsl', 'cold-bleed.lumatape.glsl']:
             self.write('examples/shaders/' + name, b'Test shader fixture\n')
         pe = bytearray(256)
@@ -143,6 +146,8 @@ class DesktopPackageTests(unittest.TestCase):
                 self.assertEqual((support/path).read_bytes(), (self.root/path).read_bytes())
         self.assertTrue((support/'licenses/rust/manifest.json').is_file())
         readme_images = ['docs/images/before-after.jpg', 'docs/images/signal-strip.svg']
+        readme_images.extend(f'docs/images/{panel}-{lang}.png'
+                             for panel in ['game', 'screen'] for lang in ['ru', 'en'])
         for path in readme_images:
             self.assertEqual((support/path).read_bytes(), (self.root/path).read_bytes())
         self.assertFalse((support/'docs/images/local-session.png').exists())
@@ -205,6 +210,14 @@ class DesktopPackageTests(unittest.TestCase):
             self.run_package()
         self.assertEqual(previous, archive.read_bytes())
         self.assertFalse(list(archive.parent.glob('.desktop-*')))
+
+    def test_native_input_without_gpu_interval_cannot_replace_package(self):
+        archive = Path(self.run_package()['archive'])
+        previous = archive.read_bytes()
+        self.capture_pe(package_desktop.CAPTURE_EXPORTS - {'vhs_capture_interval_us'})
+        with self.assertRaisesRegex(ValueError, 'required package ABI.*vhs_capture_interval_us'):
+            self.run_package()
+        self.assertEqual(previous, archive.read_bytes())
 
     def test_native_input_without_idle_health_check_cannot_replace_package(self):
         original = self.run_package()

@@ -9,9 +9,9 @@
    installer. For a portable copy, extract the entire ZIP and open `lumatape.exe`;
    keep the `engine` folder and all its files beside it.
 2. Open a game in windowed or borderless mode.
-3. Click the LumaTape tray icon, next to the Windows clock, and open "Settings…".
+3. Left-click the LumaTape icon by the Windows clock to open settings. Right-click for quick actions.
    If Windows hides the icon, open the tray's overflow menu.
-4. Choose your game window and effect, select "Turn on", and return to the game.
+4. Under "Game", choose a window and effect, select "Turn on", and return to the game.
    Try VHS Tape first. You can change effects while playing; your choice takes effect immediately.
 
 For a fullscreen effect, select "Borderless fullscreen" in the game. LumaTape
@@ -35,13 +35,18 @@ that downloads and installs the runtime if needed; portable ZIP users need it
 installed separately. Development tools are not required. HDR and exclusive
 fullscreen are unsupported.
 
-This is a preview. It has been tested in Windows through Parallels;
-physical GPU support and real-game compatibility still need validation.
+This is a preview. Earlier builds were tested in Parallels. Frame pacing
+on physical GPUs and compatibility with individual games still need testing.
 
 ## Test scene and custom effects
 
-To try effects without a game, open "Tools → Test scene" and select it under
-"Game". F11 or Alt+Enter makes the scene fullscreen; Escape returns it to a window.
+On the Game tab, click **Compare** and drag the divider across the sample.
+Use the button in the corner for a larger view. The sample is a still image
+for the selected preset and screen shape. You can try it before starting a game.
+
+To see the effect in motion or test a custom shader, click **Test scene**,
+select it in the window list, turn on the effect and switch back to the scene.
+Press F11 or Alt+Enter for fullscreen and Escape to return to a window.
 
 The "Effect" menu includes five presets. To add your own shader, choose
 "Add effect from file…" and open a `.lumatape.glsl` file. Once checked, the effect
@@ -72,9 +77,20 @@ only for a recognized driver incompatibility with texture sharing between Direct
 and OpenGL (GPU interop).
 Having the capture DLL is not enough: the driver needs `WGL_NV_DX_interop2`.
 Other capture errors do not trigger a switch. Saved manual choices stay unchanged.
-CPU processing is capped at 30 FPS; this is a limit, not a guaranteed rate.
-Settings distinguish "New frames" from "Presentation": showing the same image
-again does not count as a new frame. On ultrawide displays, capture area also
+
+Both modes target the refresh rate of the display showing the game. For example,
+a 144 Hz display sets a target of 144 FPS. The game, Windows capture and
+processing time determine how many new frames reach the screen. LumaTape
+does not generate intermediate frames.
+
+In Full mode, "Game → Frame rate" shows how many fresh captures reached the
+screen per second. Under "Performance", choose a processing mode and compare
+"New frames" with "Total presented". The latter includes repeats. When you
+return from the game, check the time and processing mode of the last reading.
+With at least four intervals between new frames, you can also see the longest
+gap and the 95th percentile (p95) for that reading.
+
+On ultrawide displays, capture area also
 affects the workload; a smaller window reduces transfer volume. Lightweight supports only overlay effects;
 full color processing requires Full mode.
 
@@ -113,7 +129,8 @@ displays a 16:9 image.
 
 ### 4:3 format
 
-Start with "Make window 4:3" in settings. LumaTape resizes the selected window's
+Click **Make 4:3** next to the window size on the Game tab. The same action
+is available on the Screen tab. LumaTape resizes the selected window's
 client area once, fitting it into the monitor's work area with room for borders,
 the title bar and DPI scaling. On a wide display, the window is centered; Windows
 resolution stays unchanged. The result is verified, and a failed change is rolled
@@ -124,12 +141,12 @@ smaller and stop filling a widescreen display.
 The game decides how to render into its resized window. If it stretches a wide
 image, select 4:3 in the game's settings too. If the game changes the size back,
 LumaTape reports that the format is no longer applied; use the same button to
-retry. It does not repeatedly resize against the game. "Restore original format"
-restores LumaTape's changes while retaining the effect's enabled state; "Turn off"
+retry. It does not repeatedly resize against the game. "Restore"
+undoes LumaTape's changes while retaining the effect's enabled state; "Turn off"
 also disables the effect. Later user or game window changes are not overwritten.
 Masking remains only for compatibility with older JSON/CLI profiles.
 
-"Windows resolution…" uses only modes enumerated by Windows, tests the candidate
+"Screen → Windows resolution → Try 4:3 on this display…" uses only modes enumerated by Windows, tests the candidate
 and applies it temporarily without writing to the registry. Settings open before
 the switch and immediately show a countdown with "Keep" and "Revert". Confirmation
 is required within 15 seconds. "Revert" retains the effect's enabled state if
@@ -148,7 +165,7 @@ processes terminating together or an OS/driver failure. A GPU/display may stretc
 | Ctrl+Shift+9 | Turn the effect on / off |
 | Ctrl+Shift+0 | Emergency off and restore changes |
 
-Existing shortcuts are preserved and listed under "Settings → Hotkeys".
+Existing shortcuts are preserved and listed under "More → Hotkeys".
 The alternative pair is Ctrl+Alt+F9 / Ctrl+Alt+F10. A registration conflict leaves the working pair in
 place. The menu's shortcut test distinguishes registration from actual receipt;
 the commands continue to act while the test is open.
@@ -177,7 +194,7 @@ reading an older profile does not overwrite its values.
 If something goes wrong, open "Tools → Last error…".
 [Report an issue](https://github.com/aiwaki/lumatape/issues).
 
-"Copy diagnostics" excludes screenshots, full paths, shader code and other
+"Performance → Copy diagnostics" excludes screenshots, full paths, shader code and other
 windows' titles; nothing is sent automatically. The local JSON log uses a bounded
 queue and continuous rotation: the current file and three backups, each up to
 4 MiB. Dropped events and write failures are counted.
@@ -196,8 +213,9 @@ protected windows/DRM, anti-cheat, whole-monitor Full capture and compatibility
 with every game are not claimed. Windows may display a capture-indicator border.
 During movement, resizing or focus loss, the effect may temporarily hide and
 reveal the original. WGC may stop sending frames for a static image: an already
-validated frame can be reused only after source, device and geometry checks,
-with no CPU copy pending. A slow transfer is not treated as a static image.
+validated frame can be reused only after source, device and geometry checks.
+When motion resumes in CPU mode, the previous image can remain visible for
+up to 100 ms while the new frame transfers.
 After a capture failure, presentation resumes only after a series of fresh
 frames. If the failure quickly recurs, the effect stays paused; turn it off and
 on to retry. This does not establish a fix on any particular physical GPU;

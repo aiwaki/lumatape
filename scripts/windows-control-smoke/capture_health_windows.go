@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"syscall"
 	"time"
@@ -27,7 +26,18 @@ type captureHealthSample struct {
 	Active     bool         `json:"active"`
 	Recovery   string       `json:"recovery"`
 	Foreground bool         `json:"foreground"`
+	Backend    string       `json:"backend"`
+	Paints     uint64       `json:"testcard_paints"`
 	Rates      captureRates `json:"frame_rates"`
+}
+
+func capturePaints(hwnd uintptr) (uint64, error) {
+	name := win32.U16("LumaTape.TestCard.Paints.v1")
+	value, _, _ := user32.NewProc("GetPropW").Call(hwnd, uintptr(unsafe.Pointer(name)))
+	if value == 0 {
+		return 0, errors.New("testcard paint counter missing: rebuild the testcard with capture-smoke support")
+	}
+	return uint64(value), nil
 }
 
 // Every mutating message rechecks HWND, PID, creation time and the actual image
@@ -122,7 +132,7 @@ func awaitCaptureState(p *peer, match func(snapshot) bool) (snapshot, error) {
 	return s, fmt.Errorf("capture state deadline: phase=%s visible=%v active=%v rates=%s", s.Runtime.Phase, s.Runtime.SurfaceVisible, s.Runtime.EffectActive, s.Runtime.FrameRates.State)
 }
 
-func runCaptureHealthCase(p *peer, target source, hwnd uintptr, original rect, initial snapshot, executable, dir string) (result error) {
+func runCaptureHealthCase(p *peer, target source, hwnd uintptr, original rect, initial snapshot, executable, dir string, options captureOptions) (result error) {
 	if err := verifyCaptureFixture(target, hwnd, executable); err != nil {
 		return err
 	}
@@ -141,7 +151,7 @@ func runCaptureHealthCase(p *peer, target source, hwnd uintptr, original rect, i
 	cfg := cloneMap(initial.Config)
 	cfg["enabled"], cfg["mode"], cfg["input_mode"] = true, "full", "mouse-exact"
 	cfg["target"] = map[string]any{"kind": "window", "window_title": target.Title, "monitor": 0}
-	cfg["capture"] = map[string]any{"transfer": "compatibility"}
+	cfg["capture"] = map[string]any{"transfer": options.Transfer}
 	cfg["screen"].(map[string]any)["shape"] = "flat"
 	cfg["aspect"].(map[string]any)["enabled"] = false
 	for _, preset := range initial.Presets {
@@ -162,17 +172,21 @@ func runCaptureHealthCase(p *peer, target source, hwnd uintptr, original rect, i
 		return errors.New("Windows did not activate the owned testcard; no input was injected")
 	}
 	active := func(s snapshot) bool {
-		return s.Runtime.Phase == "active" && s.Runtime.SurfaceVisible && s.Runtime.EffectActive && s.Runtime.Backend == "full-compatibility" && s.Runtime.FrameRates.State == "current"
+		return s.Runtime.Phase == "active" && s.Runtime.SurfaceVisible && s.Runtime.EffectActive && s.Runtime.FrameRates.State == "current"
 	}
-	if _, err = awaitCaptureState(p, active); err != nil {
+	verifyActive := func() error {
+		s, err := awaitCaptureState(p, active)
+		if err != nil {
+			return err
+		}
+		return options.verifyMeasurement(s.Runtime.Backend, s.Runtime.Metrics, s.Runtime.FrameRates, time.Now())
+	}
+	if err = verifyActive(); err != nil {
 		return err
 	}
 	intervals := make(map[string]any)
-	for _, interval := range []struct {
-		name     string
-		animate  bool
-		duration time.Duration
-	}{{"animated", true, 15 * time.Second}, {"static", false, 6 * time.Second}} {
+	defer func() { p.observe = nil }()
+	for _, interval := range captureIntervals {
 		if err = setFixtureAnimation(target, hwnd, executable, interval.animate); err != nil {
 			return err
 		}
@@ -192,33 +206,45 @@ func runCaptureHealthCase(p *peer, target source, hwnd uintptr, original rect, i
 				}
 			}
 		}
-		defer func() { p.observe = nil }()
+		paintsBefore, err := capturePaints(hwnd)
+		if err != nil {
+			return err
+		}
 		start := time.Now()
-		idleSeen, positiveFresh := false, false
-		var presentations, fresh []float64
+		var samples []captureRates
 		for time.Since(start) < interval.duration {
 			s, err := captureSnapshot(p)
 			if err != nil {
 				return err
 			}
+			paints, err := capturePaints(hwnd)
+			if err != nil {
+				return err
+			}
 			now := time.Now()
-			sample := captureHealthSample{At: now, Interval: interval.name, Phase: s.Runtime.Phase, Visible: s.Runtime.SurfaceVisible, Active: s.Runtime.EffectActive, Recovery: s.Runtime.CaptureRecovery.State, Foreground: win32.Foreground() == hwnd, Rates: s.Runtime.FrameRates}
+			sample := captureHealthSample{
+				At: now, Interval: interval.name, Phase: s.Runtime.Phase, Visible: s.Runtime.SurfaceVisible,
+				Active: s.Runtime.EffectActive, Recovery: s.Runtime.CaptureRecovery.State, Foreground: win32.Foreground() == hwnd,
+				Backend: s.Runtime.Backend, Paints: paints, Rates: s.Runtime.FrameRates,
+			}
 			if err = encoder.Encode(sample); err != nil {
 				return err
 			}
 			if !active(s) || !sample.Foreground || sample.Recovery != "ready" {
 				return fmt.Errorf("%s lost active foreground presentation: %+v", interval.name, sample)
 			}
-			if err = verifyCaptureRates(sample.Rates, now); err != nil {
+			if err = options.verifyMeasurement(s.Runtime.Backend, s.Runtime.Metrics, sample.Rates, now); err != nil {
 				return fmt.Errorf("%s: %w", interval.name, err)
 			}
-			presentations = append(presentations, *sample.Rates.PresentFPS)
-			fresh = append(fresh, *sample.Rates.FreshFrameFPS)
-			positiveFresh = positiveFresh || *sample.Rates.FreshFrameFPS > 0
-			idleSeen = idleSeen || captureIdleReuseObserved(sample.Rates, now)
+			samples = append(samples, sample.Rates)
 			time.Sleep(500 * time.Millisecond)
 		}
 		p.observe = nil
+		paintsAfter, err := capturePaints(hwnd)
+		if err != nil {
+			return err
+		}
+		end := time.Now()
 		if phaseOverflow {
 			return errors.New("capture-health state event buffer overflowed")
 		}
@@ -227,16 +253,11 @@ func runCaptureHealthCase(p *peer, target source, hwnd uintptr, original rect, i
 				return fmt.Errorf("%s had an intervening nonactive transition: %q", interval.name, phase)
 			}
 		}
-		if interval.animate && !positiveFresh {
-			return errors.New("animated interval never produced a measured fresh frame")
+		intervals[interval.name], err = summarizeCapture(interval, start, end, paintsBefore, paintsAfter, samples)
+		if err != nil {
+			return err
 		}
-		sort.Float64s(presentations)
-		sort.Float64s(fresh)
-		intervals[interval.name] = map[string]any{"seconds": time.Since(start).Seconds(), "samples": len(fresh), "median_present_fps": presentations[len(presentations)/2], "median_fresh_frame_fps": fresh[len(fresh)/2], "idle_reuse_exercised": idleSeen, "nonactive_transitions": 0}
 		emit("capture_health_interval", map[string]any{"interval": interval.name, "measurement": intervals[interval.name]})
-	}
-	if err = setFixtureAnimation(target, hwnd, executable, true); err != nil {
-		return err
 	}
 	if _, err = p.request("disable", map[string]any{}); err != nil {
 		return err
@@ -250,7 +271,7 @@ func runCaptureHealthCase(p *peer, target source, hwnd uintptr, original rect, i
 	if _, err = p.request("apply", map[string]any{"config": cfg, "source": target, "expected_config": disabled.Config, "expected_emergency_sequence": disabled.EmergencySequence}); err != nil {
 		return err
 	}
-	if _, err = awaitCaptureState(p, active); err != nil {
+	if err = verifyActive(); err != nil {
 		return err
 	}
 	if actual, err := getRect(hwnd, false); err != nil || actual != original {
@@ -282,5 +303,13 @@ func runCaptureHealthCase(p *peer, target source, hwnd uintptr, original rect, i
 	if err = p.waitExit(20 * time.Second); err != nil {
 		return err
 	}
-	return saveCapabilityEvidence(dir, "capture-health-summary", map[string]any{"intervals": intervals, "disable_reenable": true, "source_closed_phase": closed.Runtime.Phase, "source_geometry_unchanged": true, "engine_exit": 0, "png_during_measurement": false, "limitations": []string{"Not a game-internal FPS measurement or physical GPU qualification", "Static sources may still produce WGC updates; idle_reuse_exercised can be false", "Snapshots and state events do not constitute a recording of every screen refresh"}})
+	return saveCapabilityEvidence(dir, "capture-health-summary", map[string]any{
+		"requested": options, "intervals": intervals, "disable_reenable": true, "source_closed_phase": closed.Runtime.Phase,
+		"source_geometry_unchanged": true, "engine_exit": 0, "png_during_measurement": false,
+		"limitations": []string{
+			"Testcard paints are successful GDI draws, not physical refreshes or game-internal FPS",
+			"Static sources may still produce WGC updates; idle_reuse_exercised can be false",
+			"Snapshots and state events do not constitute a recording of every screen refresh",
+		},
+	})
 }

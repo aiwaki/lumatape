@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"time"
 
 	"github.com/aiwaki/lumatape/internal/config"
 	"github.com/aiwaki/lumatape/internal/geometry"
@@ -70,7 +69,7 @@ func (a *application) menu() []win32.MenuItem {
 		presets = append(presets, win32.MenuItem{ID: 100 + i, Label: p, Checked: a.cfg.Preset == p})
 	}
 	fullLabel := locale.Text("Full CRT/VHS — GPU (WGC окна)", "Full CRT/VHS — GPU (window WGC)")
-	compatibilityLabel := locale.Text("Full CRT/VHS — совместимость (CPU, до 30 кадров/с)", "Full CRT/VHS — compatibility (CPU, up to 30 FPS)")
+	compatibilityLabel := locale.Text("Full CRT/VHS — совместимость (CPU)", "Full CRT/VHS — compatibility (CPU)")
 	if a.library == nil || a.gpuCapability.State == "unavailable" {
 		fullLabel += locale.Text(" — недоступен", " — unavailable")
 	}
@@ -161,11 +160,8 @@ func (a *application) command(id int) {
 	default:
 		switch id {
 		case cmdToggle:
-			if a.suspended {
-				next.Enabled = true
-			} else {
-				next.Enabled = !next.Enabled
-			}
+			next, err = a.toggleDraft()
+			apply = err == nil
 		case cmdEmergency:
 			a.emergency()
 			return
@@ -196,15 +192,7 @@ func (a *application) command(id int) {
 			next.Aspect.Enabled, next.Aspect.Method = true, "system"
 		case cmdConfirmMode:
 			apply = false
-			if a.displaySession != nil && !a.displayTerminalSeen {
-				err = a.displaySession.Confirm()
-				if err == nil {
-					a.confirmationDeadline = time.Time{}
-				} else {
-					err = errors.Join(err, a.restoreDisplay())
-					a.cfg.Aspect.Enabled = false
-				}
-			}
+			err = a.confirmDisplay(displayConfirmation{Deadline: a.confirmationDeadline})
 		case cmdMouse:
 			next.InputMode, next.Aspect.SourceDAR, next.Aspect.Scale = "mouse-exact", 0, geometry.Fit
 		case cmdGamepad:

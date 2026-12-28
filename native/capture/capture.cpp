@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <exception>
 #include <memory>
@@ -37,6 +38,32 @@ constexpr GLenum kClampToEdge = 0x812F;
 constexpr GLenum kRGBA8 = 0x8058, kBGRA = 0x80E1;
 constexpr GLenum kPixelUnpackBuffer = 0x88EC, kPixelUnpackBufferBinding = 0x88EF;
 constexpr int kBuffers = 2;
+
+constexpr int32_t interval_us(int64_t ticks_100ns) {
+    return ticks_100ns < 0 || ticks_100ns / 10 > INT32_MAX ? -1 : static_cast<int32_t>(ticks_100ns / 10);
+}
+static_assert(interval_us(0) == 0 && interval_us(10000) == 1000 && interval_us(166667) == 16666 &&
+    interval_us(-1) == -1 && interval_us(INT64_MAX) == -1);
+
+// Keep capture cadence independent of display pacing. WGC can skip an
+// otherwise eligible compositor frame at the system's default interval.
+// The setting and readback are optional, even on a recent Windows build.
+int32_t configure_capture_interval(const GraphicsCaptureSession& session) noexcept {
+    try {
+        if (!ApiInformation::IsPropertyPresent(L"Windows.Graphics.Capture.GraphicsCaptureSession", L"MinUpdateInterval"))
+            return -1;
+        wchar_t value[7]{};
+        const auto length = GetEnvironmentVariableW(L"LUMATAPE_WGC_INTERVAL", value, 7);
+        const bool system = length == 6 && std::wstring_view(value, length) == L"system";
+        if (!system) {
+            try { session.MinUpdateInterval(std::chrono::milliseconds(1)); }
+            catch (...) { return -2; }
+        }
+        return interval_us(session.MinUpdateInterval().count());
+    } catch (...) {
+        return -1;
+    }
+}
 
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
@@ -166,6 +193,56 @@ struct Crop {
     UINT x = 0, y = 0, width = 0, height = 0;
 };
 
+// On the first change after a static interval, Map(DO_NOT_WAIT) may still
+// be busy. The last uploaded GL image remains independent of the D3D staging
+// copy. During RDP testing WGC dated a repaint 25.1171 ms ahead of the
+// local QPC at submission. Tolerate at most one 25 Hz refresh of lead, but
+// never let a future timestamp extend the local 100 ms handoff deadline.
+constexpr int64_t max_compositor_lead = 40 * 10000LL;
+constexpr bool short_readback(const Crop& shown, const Crop& pending, int64_t shown_time,
+    int64_t pending_time, int64_t submitted, int64_t now) {
+    constexpr int64_t handoff_100ns = 100 * 10000LL;
+    return shown_time > 0 && shown_time < pending_time && submitted > 0 && submitted <= now &&
+        pending_time - submitted <= max_compositor_lead &&
+        now - std::min(pending_time, submitted) < handoff_100ns &&
+        shown.client.left == pending.client.left && shown.client.top == pending.client.top &&
+        shown.client.right == pending.client.right && shown.client.bottom == pending.client.bottom &&
+        shown.x == pending.x && shown.y == pending.y &&
+        shown.width == pending.width && shown.height == pending.height;
+}
+
+// Regression: a single repaint after one idle second must not trip the
+// host's 500 ms stale gate. Polling, a late dequeue, or a new crop must
+// never renew the handoff budget.
+static_assert([] {
+    constexpr int64_t ms = 10000;
+    constexpr auto repaint = 1001 * ms;
+    constexpr Crop shown{{-960, 50, 0, 770}, 8, 31, 960, 720};
+    constexpr auto reusable = [=](Crop next, int64_t timestamp, int64_t now) {
+        return short_readback(shown, next, ms, timestamp, repaint + ms, now);
+    };
+    auto moved = shown, resized = shown, offset = shown;
+    ++moved.client.left; ++moved.client.right;
+    --resized.client.bottom; --resized.height;
+    ++offset.y;
+    constexpr auto submitted = repaint + ms;
+    constexpr auto ahead = submitted + max_compositor_lead;
+    return reusable(shown, repaint, repaint + 34 * ms) &&
+        reusable(shown, submitted + 251171, submitted + 2743) &&
+        reusable(shown, ahead, submitted + 100 * ms - 1) &&
+        !reusable(shown, ahead, submitted + 100 * ms) &&
+        !reusable(shown, ahead + 1, submitted + ms) &&
+        !reusable(shown, INT64_MAX, submitted + ms) &&
+        !reusable(moved, ahead, submitted + ms) &&
+        !reusable(shown, repaint, submitted - 1) &&
+        !reusable(shown, repaint, repaint + 100 * ms) &&
+        !reusable(shown, repaint - 500 * ms, repaint + ms) &&
+        !reusable(shown, ms, repaint + ms) &&
+        !reusable(moved, repaint, repaint + ms) &&
+        !reusable(resized, repaint, repaint + ms) &&
+        !reusable(offset, repaint, repaint + ms);
+}());
+
 bool get_client(HWND hwnd, RECT& out) {
     RECT client{};
     POINT origin{};
@@ -263,6 +340,7 @@ struct VhsCapture {
     DWORD target_pid = 0, target_thread = 0;
     bool apartment_initialized = false;
     uint32_t transfer = VHS_CAPTURE_TRANSFER_GPU;
+    int32_t update_interval_us = -1;
     Interop interop;
     HANDLE interop_device = nullptr, interop_object = nullptr;
     GLuint texture = 0;
@@ -490,6 +568,9 @@ struct VhsCapture {
         session = pool.CreateCaptureSession(item);
         session.IsCursorCaptureEnabled(false);
         require(!session.IsCursorCaptureEnabled(), "Windows did not disable cursor capture");
+        // The CPU path also needs a fresh source at each presentation. Its
+        // transfer rate is bounded by the host, with one readback in flight.
+        update_interval_us = configure_capture_interval(session);
         session.StartCapture();
     }
 
@@ -636,9 +717,9 @@ struct VhsCapture {
         }
         // This is a logical ownership guard; only GPU mode takes an NV lock.
         locked = true;
-        last_crop.client = current_client;
+        // Keep the actual uploaded crop for the pending-copy geometry check.
         out = {sizeof(out), texture, texture_width, texture_height,
-            last_crop.client.left, last_crop.client.top, updated ? 1U : 0U, dropped,
+            current_client.left, current_client.top, updated ? 1U : 0U, dropped,
             timestamp, std::max<int64_t>(0, qpc_100ns() - timestamp), serial};
         return 1;
     }
@@ -782,6 +863,12 @@ struct VhsCapture {
 
 uint32_t VHS_CALL vhs_capture_abi_version(void) { return 1; }
 
+int32_t VHS_CALL vhs_capture_interval_us(VhsCapture* capture) {
+    if (!capture || capture->thread_id != GetCurrentThreadId() || capture->gl_context != wglGetCurrentContext())
+        return -1;
+    return capture->update_interval_us;
+}
+
 int32_t VHS_CALL vhs_capture_open(uintptr_t hwnd, VhsCapture** out_capture, char* error, uint32_t capacity) {
     return vhs_capture_open_ex(hwnd, VHS_CAPTURE_TRANSFER_GPU, out_capture, error, capacity);
 }
@@ -854,11 +941,13 @@ int32_t VHS_CALL vhs_capture_can_reuse_idle(VhsCapture* capture, char* error, ui
         DWORD pid = 0;
         const DWORD tid = GetWindowThreadProcessId(capture->hwnd, &pid);
         RECT current_client{};
-        return capture->valid_frame && !capture->pending_frame &&
+        return capture->valid_frame &&
             !capture->source_closed->load() && IsWindow(capture->hwnd) &&
             pid == capture->target_pid && tid == capture->target_thread &&
             IsWindowVisible(capture->hwnd) && !IsIconic(capture->hwnd) &&
-            get_client(capture->hwnd, current_client) && EqualRect(&current_client, &capture->last_crop.client) ? 1 : 0;
+            get_client(capture->hwnd, current_client) && EqualRect(&current_client, &capture->last_crop.client) &&
+            (!capture->pending_frame || short_readback(capture->last_crop, capture->pending_crop,
+                capture->timestamp, capture->pending_timestamp, capture->pending_copy_started, qpc_100ns())) ? 1 : 0;
     });
 }
 

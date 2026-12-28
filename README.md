@@ -28,6 +28,17 @@ LumaTape накладывает эффекты на окно игры и мож�
   </tr>
 </table>
 
+<table>
+  <tr>
+    <th width="50%"><samp>ИГРА · ВЫБОР ЭФФЕКТА</samp></th>
+    <th width="50%"><samp>ЭКРАН · ФОРМАТ 4:3</samp></th>
+  </tr>
+  <tr>
+    <td><img src="docs/images/game-ru.png" width="580" alt="Вкладка «Игра» с образцом VHS Tape на скруглённом экране и кнопкой «Сравнить»"></td>
+    <td><img src="docs/images/screen-ru.png" width="580" alt="Вкладка «Экран» после изменения размера окна на 4:3 с кнопкой «Восстановить»"></td>
+  </tr>
+</table>
+
 <hr>
 
 <p align="center"><sub><a href="LICENSE">MIT</a> &nbsp; · &nbsp; <a href="third_party/README.md">Лицензии компонентов</a></sub></p>

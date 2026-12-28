@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
 	"testing"
@@ -139,9 +140,213 @@ func TestFrameRatesEmptyJSONUsesNullRates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"state":"unavailable","present_fps":null,"fresh_frame_fps":null,"sample_seconds":0,"observed_at":null,"last_fresh_frame_at":null}`
+	want := `{"wgc_interval_us":0,"refresh_hz":0,"state":"unavailable","present_fps":null,"fresh_frame_fps":null,"sample_seconds":0,"observed_at":null,"last_fresh_frame_at":null}`
 	if string(data) != want {
 		t.Fatalf("unavailable FPS JSON = %s", data)
+	}
+}
+
+func TestFrameRatesMeasuredContextAndStagesSurvivePause(t *testing.T) {
+	start := time.Unix(1000, 0)
+	m := NewFrameMetrics(start)
+	gpu := frameRateContext(true, false, false, 144)
+	for i := 0; i <= 6; i++ {
+		// At 3s the interval starts at 1s, so only samples 3..6 count.
+		sample := FrameMetricSample{
+			FrameRateContext: gpu, CaptureAvailable: true, CaptureFresh: i%2 == 0, Presented: i > 0,
+			AcquireMS: float64(i), ReleaseMS: 0, SwapMS: float64(i * 2),
+		}
+		if i == 3 {
+			sample.SwapMS = math.NaN()
+		}
+		m.Observe(start.Add(time.Duration(i)*500*time.Millisecond), sample)
+	}
+	now := start.Add(3 * time.Second)
+	live := m.FrameRates(now, true)
+	requireFPS(t, live.PresentFPS, 2)
+	requireFPS(t, live.FreshFrameFPS, 1)
+	if live.FrameRateContext != gpu || live.AcquireMS == nil || *live.AcquireMS != 4.5 ||
+		live.ReleaseMS == nil || *live.ReleaseMS != 0 || live.SwapMS == nil || *live.SwapMS != 10 {
+		t.Fatalf("stage means did not follow the FPS window: %+v", live)
+	}
+	paused := m.FrameRates(now.Add(time.Minute), false)
+	if paused.AcquireMS != nil || paused.ReleaseMS != nil || paused.SwapMS != nil || paused.LastSample == nil {
+		t.Fatalf("paused timings published as current or lost: %+v", paused)
+	}
+	if paused.LastSample.AcquireMS == nil {
+		t.Fatal("missing historical acquire time")
+	}
+	*paused.LastSample.AcquireMS = 99
+	resume := now.Add(2 * time.Minute)
+	m.Observe(resume, FrameMetricSample{FrameRateContext: gpu, CaptureAvailable: true})
+	warming := m.FrameRates(resume, true)
+	if warming.State != "warming-up" || warming.LastSample == nil {
+		t.Fatalf("resume lost the qualified sample: %+v", warming)
+	}
+	// Verify both exported JSON shapes, including absence of a GPU FPS cap.
+	for _, sample := range []any{live, warming.LastSample} {
+		data, err := json.Marshal(sample)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(data, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if fields["backend"] != "full-gpu" || fields["refresh_hz"] != 144.0 || fields["pacing"] != "vsync" ||
+			fields["cpu_cap_fps"] != nil || fields["acquire_ms"] != 4.5 || fields["release_ms"] != 0.0 || fields["swap_ms"] != 10.0 {
+			t.Fatalf("incorrect measured context or stage times: %s", data)
+		}
+	}
+}
+
+func TestFrameRatesAutomaticModeChangesResetBothWindows(t *testing.T) {
+	start := time.Unix(1000, 0)
+	gpu := frameRateContext(true, false, true, 144)
+	cpu := frameRateContext(true, true, true, 144)
+	if cpu.Backend != "full-compatibility" || cpu.RefreshHz != 144 || cpu.Pacing != "timer" {
+		t.Fatalf("incorrect CPU context: %+v", cpu)
+	}
+	data, err := json.Marshal(cpu)
+	if err != nil || bytes.Contains(data, []byte("cpu_cap_fps")) {
+		t.Fatalf("unexpected CPU cap or invalid context: %s (%v)", data, err)
+	}
+	for _, next := range []FrameRateContext{
+		cpu, frameRateContext(true, false, false, 144), frameRateContext(true, false, true, 60),
+	} {
+		m := NewFrameMetrics(start)
+		now := start.Add(FrameMetricWarmup)
+		for i := 0; i <= 60; i++ {
+			now = now.Add(time.Second/60 + 1)
+			m.Observe(now, FrameMetricSample{
+				FrameRateContext: gpu, CaptureAvailable: true, Presented: true, CaptureFresh: true, SwapMS: 77,
+			})
+		}
+		if m.Snapshot().Frames == 0 || m.FrameRates(now, false).LastSample == nil {
+			t.Fatal("GPU run did not qualify")
+		}
+		now = now.Add(time.Millisecond)
+		sample := FrameMetricSample{FrameRateContext: next, CaptureAvailable: true, Presented: true, SwapMS: 2}
+		m.Observe(now, sample)
+		if s := m.FrameRates(now, true); s.State != "warming-up" || s.LastSample != nil || s.FrameRateContext != next {
+			t.Fatalf("mixed short windows: %+v", s)
+		}
+		m.Observe(now.Add(FrameMetricWarmup-time.Nanosecond), sample)
+		if s := m.Snapshot(); s.Frames != 0 || s.FrameRateContext != next {
+			t.Fatalf("mixed percentile windows: %+v", s)
+		}
+		m.Observe(now.Add(FrameMetricWarmup), sample)
+		if s := m.Snapshot(); s.Frames != 1 || s.Swap.Count != 1 || *s.Swap.Max != 2 {
+			t.Fatalf("warmup did not restart on mode change: %+v", s)
+		}
+	}
+}
+
+func TestFrameRatesLightweightOmitsCaptureTimes(t *testing.T) {
+	start := time.Unix(1000, 0)
+	m := NewFrameMetrics(start)
+	ctx := frameRateContext(false, true, true, 0)
+	now := start.Add(FrameMetricWarmup)
+	for i := 0; i <= 4; i++ {
+		now = now.Add(500 * time.Millisecond)
+		m.Observe(now, FrameMetricSample{
+			FrameRateContext: ctx, Presented: true, AcquireMS: 3, ReleaseMS: 4, SwapMS: 0,
+		})
+	}
+	s := m.FrameRates(now, true)
+	if s.Backend != "lightweight" || s.RefreshHz != 0 || s.Pacing != "timer" ||
+		s.AcquireMS != nil || s.ReleaseMS != nil || s.SwapMS == nil || *s.SwapMS != 0 {
+		t.Fatalf("unexpected Lightweight measurement: %+v", s)
+	}
+	if summary := m.Snapshot(); summary.Acquire.Count != 0 || summary.Release.Count != 0 || summary.Swap.Count != 5 {
+		t.Fatalf("Lightweight included unavailable capture stages: %+v", summary)
+	}
+}
+
+func TestFrameRatesQualifiedPauseObserveAllocations(t *testing.T) {
+	now := time.Unix(1000, 0)
+	m := NewFrameMetrics(now)
+	sample := FrameMetricSample{FrameRateContext: frameRateContext(true, false, false, 60), CaptureAvailable: true, CaptureFresh: true, SwapMS: 1}
+	if n := testing.AllocsPerRun(20, func() {
+		for i := 0; i <= 4; i++ {
+			now = now.Add(500 * time.Millisecond)
+			sample.Presented = i > 0
+			m.Observe(now, sample)
+		}
+	}); n != 0 {
+		t.Fatalf("retaining stage means allocated %v objects", n)
+	}
+	if !m.rates.lastSample.qualified || m.rates.lastSample.freshP95 != 500*time.Millisecond {
+		t.Fatal("test never retained a qualified interval")
+	}
+}
+
+func TestFrameRatesFreshIntervalsIgnoreRepeatsAndPreservePause(t *testing.T) {
+	start := time.Unix(1000, 0)
+	m := NewFrameMetrics(start)
+	sample := FrameMetricSample{FrameRateContext: frameRateContext(true, false, false, 60), CaptureAvailable: true}
+	// Nineteen 50ms gaps and one 250ms gap. The overlay still swaps every
+	// 10ms throughout that stall, which a present-only metric would hide.
+	now := start
+	for i := 0; i <= 120; i++ {
+		now = start.Add(time.Duration(i) * 10 * time.Millisecond)
+		sample.Presented = i > 0
+		sample.CaptureFresh = i%5 == 0 && (i <= 95 || i == 120)
+		m.Observe(now, sample)
+	}
+	live := m.FrameRates(now, true)
+	requireFPS(t, live.PresentFPS, 100)
+	check := func(gaps FreshIntervals) {
+		t.Helper()
+		if gaps.FreshIntervalP95MS == nil || *gaps.FreshIntervalP95MS != 50 ||
+			gaps.FreshIntervalMaxMS == nil || *gaps.FreshIntervalMaxMS != 250 {
+			t.Fatalf("fresh gaps do not match presentation times: %+v", gaps)
+		}
+	}
+	check(live.FreshIntervals)
+	*live.FreshIntervalMaxMS = 0
+	check(live.LastSample.FreshIntervals)
+	paused := m.FrameRates(now.Add(time.Minute), false)
+	if paused.FreshIntervals != (FreshIntervals{}) || paused.LastSample == nil {
+		t.Fatal("stale gap estimate presented as live or lost from history")
+	}
+	check(paused.LastSample.FreshIntervals)
+	now = now.Add(time.Minute)
+	sample.Presented = false
+	for i := 0; i <= 4; i++ {
+		m.Observe(now, sample)
+		s := m.FrameRates(now, true)
+		if i < 4 {
+			if s.FreshIntervals != (FreshIntervals{}) {
+				t.Fatal("pause or preceding gaps leaked into the next window")
+			}
+			if i == 0 {
+				check(s.LastSample.FreshIntervals)
+			}
+		} else if s.FreshIntervalMaxMS == nil || *s.FreshIntervalMaxMS != 250 {
+			t.Fatal("four new complete gaps did not qualify")
+		}
+		now = now.Add(250 * time.Millisecond)
+		sample.Presented = true
+	}
+	sample.FrameRateContext = frameRateContext(true, true, true, 60)
+	m.Observe(now, sample)
+	if s := m.FrameRates(now, true); s.LastSample != nil || s.FreshIntervals != (FreshIntervals{}) {
+		t.Fatal("GPU intervals leaked into CPU mode")
+	}
+}
+
+func TestFrameRatesFreshIntervalsNeedBothEndpointsInWindow(t *testing.T) {
+	start := time.Unix(1000, 0)
+	m := NewFrameMetrics(start)
+	now := recordRateFrames(m, start, 21, 10, 5, true)
+	s := m.FrameRates(now, true)
+	if s.FreshIntervalP95MS == nil || *s.FreshIntervalP95MS != 500 {
+		t.Fatal("interval starting exactly at the two-second cutoff was excluded")
+	}
+	s = m.FrameRates(now.Add(time.Millisecond), true)
+	if s.State != "current" || s.FreshIntervals != (FreshIntervals{}) || s.LastSample.FreshIntervalMaxMS == nil {
+		t.Fatal("interval crossing the cutoff should only remain in the historical sample")
 	}
 }
 
@@ -216,5 +421,61 @@ func TestFrameRatesHistoricalSampleIsQualifiedAndDetached(t *testing.T) {
 		m.rates.observe(now.Add(time.Second), FrameMetricSample{CaptureAvailable: false})
 	}); allocations != 0 {
 		t.Fatalf("observe allocated %v objects", allocations)
+	}
+}
+
+func TestCPUReadbackCountsDrainWhileCopyPending(t *testing.T) {
+	start := time.Unix(1000, 0)
+	m := NewFrameMetrics(start)
+	c := frameRateContext(true, true, true, 144)
+	c.WGCIntervalUS = 1000
+	for i := 0; i <= 60; i++ {
+		m.Observe(start.Add(time.Duration(i)*time.Second/60), FrameMetricSample{
+			FrameRateContext: c, CaptureAvailable: true, CaptureFresh: i%2 == 0,
+			Presented: i > 0, DrainDrops: uint32(i % 2),
+		})
+	}
+	now := start.Add(time.Second)
+	got := m.FrameRates(now, true)
+	requireFPS(t, got.PresentFPS, 60)
+	requireFPS(t, got.FreshFrameFPS, 30)
+	last := m.FrameRates(now, false).LastSample
+	if got.DrainDrops != 30 || got.RefreshHz != 144 || last == nil ||
+		last.DrainDrops != 30 || last.RefreshHz != 144 || last.WGCIntervalUS != 1000 {
+		t.Fatalf("CPU pending readback: %+v, last=%+v", got, last)
+	}
+}
+
+func TestWGCReadbackAndDrainCountsFollowShownFrames(t *testing.T) {
+	start := time.Unix(1000, 0)
+	m := NewFrameMetrics(start)
+	c := frameRateContext(true, false, false, 120)
+	c.WGCIntervalUS = 1000
+	for i := 0; i <= 120; i++ {
+		var dropped uint32
+		if i%4 == 0 {
+			dropped = 1
+		}
+		m.Observe(start.Add(time.Duration(i)*time.Second/120), FrameMetricSample{
+			FrameRateContext: c, CaptureAvailable: true, CaptureFresh: i%4 == 0, Presented: i > 0, DrainDrops: dropped,
+		})
+	}
+	now := start.Add(time.Second)
+	got := m.FrameRates(now, true)
+	requireFPS(t, got.PresentFPS, 120)
+	requireFPS(t, got.FreshFrameFPS, 30)
+	if got.DrainDrops != 30 || got.WGCIntervalUS != 1000 {
+		t.Fatal(got)
+	}
+	last := m.FrameRates(now, false).LastSample
+	if last == nil || last.DrainDrops != 30 || last.WGCIntervalUS != 1000 {
+		t.Fatal(last)
+	}
+	c.WGCIntervalUS = 0
+	c.WGCSystemDefault = true
+	m.Observe(now.Add(time.Millisecond*10), FrameMetricSample{FrameRateContext: c, CaptureAvailable: true, CaptureFresh: true, Presented: true})
+	after := m.FrameRates(now.Add(time.Millisecond*10), true)
+	if after.LastSample != nil || after.DrainDrops != 0 || !after.WGCSystemDefault {
+		t.Fatal(after)
 	}
 }

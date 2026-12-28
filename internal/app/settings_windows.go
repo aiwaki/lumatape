@@ -100,7 +100,7 @@ func (a *application) openSettings() {
 	edit(uiIntensity, locale.Text("Интенсивность %", "Intensity %"), 261, 1)
 	combo(uiShape, locale.Text("Форма экрана", "Screen shape"), 306, 1)
 	add(uiEnabled, "BUTTON", locale.Text("Фильтр включён", "Filter enabled"), 18, 342, 390, 28, 1, win32.StyleTab|win32.StyleCheck)
-	label(locale.Text("Lightweight: строки, шум и края экрана.\r\nFull: обработка пикселей — мягкость, свечение, VHS.\r\nGPU проверяется при применении. CPU — явный выбор, до 30 FPS.", "Lightweight: scanlines, noise and screen edges.\r\nFull: pixel processing — softness, bloom, VHS.\r\nGPU checked when applied. CPU is explicit, up to 30 FPS."), 18, 385, 407, 80, 1)
+	label(locale.Text("Lightweight: строки, шум и края экрана.\r\nFull: обработка пикселей — мягкость, свечение, VHS.\r\nGPU проверяется при применении. CPU учитывает частоту монитора.", "Lightweight: scanlines, noise and screen edges.\r\nFull: pixel processing — softness, bloom, VHS.\r\nGPU checked when applied. CPU pacing follows the display refresh rate."), 18, 385, 407, 80, 1)
 	label(locale.Text("Subtle CRT намеренно деликатный.\r\nНовые значения применяются кнопкой внизу.", "Subtle CRT is intentionally delicate.\r\nApply new values using the button below."), 18, 478, 407, 46, 1)
 	combo(uiAspect, locale.Text("Формат 4:3", "4:3 format"), 94, 2)
 	combo(uiInput, locale.Text("Искажения изображения", "Image distortion"), 135, 2)

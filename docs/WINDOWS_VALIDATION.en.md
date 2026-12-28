@@ -64,7 +64,7 @@ cover rules, not thousands of real display or game sessions.
 |---|---|
 | First launch | One Tauri icon and one engine; no application panel, Go tray icon or WebView2 descendant. A fresh profile starts disabled. |
 | Second launch | The second instance exits without another engine, overlay or hotkey registration. |
-| Menu | Left and right click open the same native menu. Version appears immediately above Quit; About LumaTape opens the project GitHub URL. |
+| Menu | Left-click opens settings. Right-click opens the native menu. Settings… in the menu returns to the same window. Version appears immediately above Quit; About LumaTape opens the project GitHub URL. |
 | Language | Russian Windows UI language selects RU; other UI languages select EN. Regions/date formats do not decide the language. Restart to apply a Windows UI language change. |
 | Source | Game lists actual windows and distinguishes duplicate titles. A closed source is not replaced by a different same-title process. |
 | Status | With the effect off, select a source and immediately open the tray. Neither the menu nor the tooltip should briefly claim Active. Repeat after a hotkey, focus loss and source closure; an enabled preference alone does not mean a visible effect. |
@@ -150,7 +150,7 @@ must report a useful error without replacing the last working program. The
 
 ## Input, focus and geometry
 
-**Settings → Image distortion → Accurate clicks** and **Allow arbitrary
+**Screen → Scaling and aspect ratio → Image distortion → Accurate clicks** and **Allow arbitrary
 distortion** both support keyboard and mouse. Accurate clicks keeps the image and
 native interaction aligned; the built-in curved shape projects the cursor drawing
 without moving Windows coordinates or injecting game input. Arbitrary distortion
@@ -181,8 +181,13 @@ conflict without losing the working emergency shortcut.
 
 ## Format and recovery
 
-Settings offers Make window 4:3, Restore original format and a separate Windows
-resolution change. Window formatting must save restoration state, fit the client
+Under Screen, check Make window 4:3, Restore and Windows resolution.
+Apply 4:3 with the effect off. Confirm the display mode if selected.
+Turn on the effect from settings, then repeat from the tray. Check that the
+format stays applied. Selecting another game must not transfer the change to it.
+A second Turn on command while the tray refreshes must not disable the effect.
+
+Window formatting must save restoration state, fit the client
 and frame into the monitor work area, and verify the actual client size. It adds
 no mask. Test game-enforced size limits, subsequent game resizes, explicit retry
 and preset changes without repeated resizing. 1280×1024 is 5:4; the game still
@@ -211,8 +216,11 @@ stale frames after every geometry transition.
 
 Measure after warm-up with PNG capture disabled. Save duration, fresh-frame count,
 frame age distribution, transfer/submission timings, stalls, focus interruptions
-and memory growth. GPU shader time alone is not total latency. CPU transfer is
-capped at 30 FPS; the cap does not promise sustained 30 FPS.
+and memory growth. GPU shader time alone is not total latency. Test GPU and CPU transfer
+with the same moving source at 60 and 144 Hz if both modes are available.
+Move the window to another display and verify that `refresh_hz` follows it.
+Compare fresh frames with total presentations including repeats. Check frame
+spacing during motion and after resuming.
 
 Use a stationary source and deterministic pointer motion, then qualify real games
 in windowed/borderless mode on physical hardware. Separate portable tests, Mac
@@ -234,9 +242,12 @@ On the new candidate, check:
   static source from a silently stalled source; record this limitation.
 - Alt+Tab, opening settings, minimize/restore, source closure and off/on. Unrelated
   foreground windows must remain uncovered.
-- CPU: record `frame_rates.present_fps` and `fresh_frame_fps` separately. Check the
-  timestamp of `last_sample` after returning to settings; an old measurement must
-  not be labelled current. A static source need not produce 30 new frames per second.
+- Full GPU and CPU. Compare Game → Frame rate with `frame_rates.fresh_frame_fps`
+  and Performance → Total presented with `present_fps`. Check repeated frames.
+  With at least four intervals between fresh frames, verify p95 and the longest
+  gap for that reading. Both should be unavailable with fewer intervals.
+  Check the timestamp of `last_sample` after returning to settings; an old measurement must
+  not be labelled current. A static source may produce no new frames.
 - Format at 2560×1080, 3440×1440 and 5120×1440, including frames, DPI and negative
   coordinates. Verify actual client dimensions. These exercise the general
   calculation rather than special handling for one monitor.

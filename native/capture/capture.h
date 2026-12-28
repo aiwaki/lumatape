@@ -82,6 +82,10 @@ typedef struct VhsCaptureTelemetryV1 {
 // original OpenGL context current. The host must be per-monitor-DPI-aware.
 // UTF-8 errors are bounded and always NUL-terminated when capacity > 0.
 VHS_API uint32_t VHS_CALL vhs_capture_abi_version(void);
+// Optional ABI v1 diagnostic. WGC MinUpdateInterval readback at setup
+// in whole microseconds (including 0), -1 unavailable, -2 setter failed.
+// This does not measure source or presentation cadence.
+VHS_API int32_t VHS_CALL vhs_capture_interval_us(VhsCapture* capture);
 // Window-only WGC. Rejects current-process windows, child windows, HDR/Advanced
 // Color, missing cursor-disable API, and drivers without a working GPU interop.
 // On failure normally *out_capture remains NULL. If partial initialization
@@ -99,7 +103,8 @@ VHS_API int32_t VHS_CALL vhs_capture_get_stats(VhsCapture* capture,
 VHS_API int32_t VHS_CALL vhs_capture_get_telemetry_v1(VhsCapture* capture,
     VhsCaptureTelemetryV1* telemetry, char* error, uint32_t error_capacity);
 // Optional idle-reuse health check during a successful acquire, before release.
-// 1: valid same-geometry texture, live source/device, no pending CPU copy;
+// 1: valid same-geometry texture, live source/device, and either no pending
+// CPU copy or a newer matching WGC frame in flight aged less than 100 ms.
 // 0: reuse is not validated; -1: API/device error, stop presenting.
 // Empty WGC pools are normal for unchanged content (not a liveness guarantee).
 VHS_API int32_t VHS_CALL vhs_capture_can_reuse_idle(VhsCapture* capture,

@@ -47,6 +47,7 @@ var (
 	setWindowPos      = user32.NewProc("SetWindowPos")
 	fillRect          = user32.NewProc("FillRect")
 	getModule         = kernel32.NewProc("GetModuleHandleW")
+	copyWindowData    = kernel32.NewProc("RtlMoveMemory")
 	createDC          = gdi32.NewProc("CreateCompatibleDC")
 	deleteDC          = gdi32.NewProc("DeleteDC")
 	createBitmap      = gdi32.NewProc("CreateCompatibleBitmap")
@@ -104,6 +105,8 @@ type cardState struct {
 	fullscreen                 fullscreenState
 	fullscreenButton           uintptr
 	captureSmoke               bool
+	smokeInterval              time.Duration
+	paints                     uintptr
 	animationPaused            bool
 	err                        error
 }
@@ -124,14 +127,19 @@ func main() {
 	pointerTest := flag.Bool("pointer-test", false, "native corner/center targets with hover, click, capture, drag and wheel observations")
 	fullscreen := flag.Bool("fullscreen", false, "start borderless on the current monitor; F11 / Alt+Enter toggle, Escape returns to window")
 	captureSmoke := flag.Bool("capture-smoke", false, "developer smoke: allow the verified helper to pause animation without hiding the source")
+	smokeFPS := flag.Int("smoke-fps", 0, "developer smoke: target source paints per second with --capture-smoke (1–500, 0 keeps WM_TIMER)")
 	flag.Parse()
-	if err := run(*width, *height, *colorField, *pointerTest, *fullscreen, *captureSmoke); err != nil {
+	if err := run(*width, *height, *colorField, *pointerTest, *fullscreen, *captureSmoke, *smokeFPS); err != nil {
 		fmt.Fprintln(os.Stderr, "LumaTape test card:", err)
 		os.Exit(1)
 	}
 }
 
-func run(width, height int, colorField, pointerTest, fullscreen, captureSmoke bool) error {
+func run(width, height int, colorField, pointerTest, fullscreen, captureSmoke bool, smokeFPS int) error {
+	interval, err := smokePeriod(captureSmoke, smokeFPS)
+	if err != nil {
+		return err
+	}
 	if width < 320 || height < 240 || width > 16384 || height > 16384 {
 		return fmt.Errorf("initial client size must be between 320x240 and 16384x16384")
 	}
@@ -166,7 +174,7 @@ func run(width, height int, colorField, pointerTest, fullscreen, captureSmoke bo
 		return fmt.Errorf("register testcard class: %w", err)
 	}
 	defer unregisterClass.Call(uintptr(unsafe.Pointer(name)), instance)
-	card = cardState{start: time.Now(), colorField: colorField, pointerTest: pointerTest, captureSmoke: captureSmoke}
+	card = cardState{start: time.Now(), colorField: colorField, pointerTest: pointerTest, captureSmoke: captureSmoke, smokeInterval: interval}
 	if captureSmoke {
 		if err := registerCaptureSmoke(); err != nil {
 			return err
@@ -202,11 +210,12 @@ func run(width, height int, colorField, pointerTest, fullscreen, captureSmoke bo
 	if ok == 0 {
 		return fmt.Errorf("size physical client rectangle: %w", err)
 	}
-	timer, _, err := setTimer.Call(hwnd, 1, 16, 0)
-	if timer == 0 {
-		return fmt.Errorf("create animation timer: %w", err)
+	if err := card.startAnimation(hwnd); err != nil {
+		return err
 	}
-	defer killTimer.Call(hwnd, 1)
+	if interval == 0 {
+		defer killTimer.Call(hwnd, 1)
+	}
 	if err := card.createFullscreenButton(hwnd, instance); err != nil {
 		return err
 	}
@@ -217,6 +226,9 @@ func run(width, height int, colorField, pointerTest, fullscreen, captureSmoke bo
 		}
 	}
 	fmt.Printf("LumaTape test card: %dx%d physical client pixels; select title %q in LumaTape.\n", width, height, windowTitle)
+	if interval > 0 {
+		return card.runSmokeLoop(hwnd)
+	}
 	var msg message
 	for {
 		status, _, err := getMessage.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
@@ -226,13 +238,16 @@ func run(width, height int, colorField, pointerTest, fullscreen, captureSmoke bo
 		if status == 0 {
 			break
 		}
-		if card.fullscreenKey(hwnd, msg) {
-			continue
-		}
-		translateMessage.Call(uintptr(unsafe.Pointer(&msg)))
-		dispatchMessage.Call(uintptr(unsafe.Pointer(&msg)))
+		card.dispatch(hwnd, &msg)
 	}
 	return card.err
+}
+
+func (s *cardState) dispatch(hwnd uintptr, msg *message) {
+	if !s.fullscreenKey(hwnd, *msg) {
+		translateMessage.Call(uintptr(unsafe.Pointer(msg)))
+		dispatchMessage.Call(uintptr(unsafe.Pointer(msg)))
+	}
 }
 
 func windowProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
@@ -259,7 +274,7 @@ func windowProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 	case 0x0001: // WM_CREATE
 		user32.NewProc("SetPropW").Call(hwnd, uintptr(unsafe.Pointer(clickProperty)), 1)
 		if card.captureSmoke {
-			user32.NewProc("SetPropW").Call(hwnd, uintptr(unsafe.Pointer(captureSmokeProperty)), 2)
+			setSmokeProperty.Call(hwnd, uintptr(unsafe.Pointer(captureSmokeProperty)), 2)
 		}
 	case 0x0002: // WM_DESTROY
 		if card.pointerTest {
@@ -268,23 +283,33 @@ func windowProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 			}
 		}
 		user32.NewProc("RemovePropW").Call(hwnd, uintptr(unsafe.Pointer(clickProperty)))
-		user32.NewProc("RemovePropW").Call(hwnd, uintptr(unsafe.Pointer(captureSmokeProperty)))
-		killTimer.Call(hwnd, 1)
+		if card.captureSmoke {
+			user32.NewProc("RemovePropW").Call(hwnd, uintptr(unsafe.Pointer(captureSmokeProperty)))
+			user32.NewProc("RemovePropW").Call(hwnd, uintptr(unsafe.Pointer(capturePaintsProperty)))
+		}
+		if card.smokeInterval == 0 {
+			killTimer.Call(hwnd, 1)
+		}
 		postQuit.Call(0)
 		return 0
 	case 0x0014: // WM_ERASEBKGND: the backbuffer paints the complete client area.
 		return 1
 	case 0x0024: // WM_GETMINMAXINFO
-		info := (*minMaxInfo)(unsafe.Pointer(lparam))
+		if lparam == 0 {
+			return 0
+		}
+		// lParam points at native memory owned by Windows for this callback.
+		// Write only the track size, preserving the other MINMAXINFO fields.
 		dpi, _, _ := getWindowDPI.Call(hwnd)
 		minimum := rect{Right: 320, Bottom: 240}
 		if !card.fullscreen.active {
 			adjustRect.Call(uintptr(unsafe.Pointer(&minimum)), 0x00CF0000, 0, 0, dpi)
 		}
-		info.MinTrackSize = point{minimum.Right - minimum.Left, minimum.Bottom - minimum.Top}
+		size := point{minimum.Right - minimum.Left, minimum.Bottom - minimum.Top}
+		copyWindowData.Call(lparam+unsafe.Offsetof(minMaxInfo{}.MinTrackSize), uintptr(unsafe.Pointer(&size)), unsafe.Sizeof(size))
 		return 0
 	case 0x0005, 0x0113: // WM_SIZE, WM_TIMER
-		if msg == 0x0113 && card.animationPaused {
+		if msg == 0x0113 && (card.animationPaused || card.smokeInterval > 0) {
 			return 0 // KillTimer may leave one already-queued WM_TIMER.
 		}
 		if msg == 0x0005 {
@@ -300,7 +325,11 @@ func windowProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 			card.refitFullscreen(hwnd)
 			return 0
 		}
-		r := (*rect)(unsafe.Pointer(lparam))
+		if lparam == 0 {
+			return 0
+		}
+		var r rect
+		copyWindowData.Call(uintptr(unsafe.Pointer(&r)), lparam, unsafe.Sizeof(r))
 		ok, _, err := setWindowPos.Call(hwnd, 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 0x4|0x10)
 		if ok == 0 {
 			card.err = fmt.Errorf("apply DPI rectangle: %w", err)
@@ -398,6 +427,10 @@ func (c *cardState) paint(hwnd uintptr) error {
 		return fmt.Errorf("begin paint: %w", err)
 	}
 	defer endPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+	return c.paintClient(hwnd, dc)
+}
+
+func (c *cardState) paintClient(hwnd, dc uintptr) error {
 	var client rect
 	ok, _, err := getClientRect.Call(hwnd, uintptr(unsafe.Pointer(&client)))
 	if ok == 0 {
@@ -414,6 +447,15 @@ func (c *cardState) paint(hwnd uintptr) error {
 	ok, _, err = bitBlt.Call(dc, 0, 0, uintptr(w), uintptr(h), c.dc, 0, 0, 0x00CC0020) // SRCCOPY
 	if ok == 0 {
 		return fmt.Errorf("present paint buffer: %w", err)
+	}
+	if c.captureSmoke {
+		// Zero means no successful blit yet. A paint is a GDI submission,
+		// not evidence of a distinct WGC frame or a desktop refresh.
+		c.paints++
+		stored, _, err := setSmokeProperty.Call(hwnd, uintptr(unsafe.Pointer(capturePaintsProperty)), c.paints)
+		if stored == 0 {
+			return fmt.Errorf("publish capture smoke paint count: %w", err)
+		}
 	}
 	return nil
 }

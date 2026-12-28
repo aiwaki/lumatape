@@ -144,6 +144,11 @@ func (a *application) ApplyDraft(next config.Config, selected ...win32.Window) e
 	return a.applyPreferences(next, true, true, selected, false)
 }
 
+func (a *application) toggleDraft() (config.Config, error) {
+	live := win32.SameProcess(a.target.Handle, a.target.PID) && win32.CaptureSourceAllowed(a.target.Handle)
+	return toggleDraft(a.cfg, a.suspended, a.controllerPID != 0, live)
+}
+
 func (a *application) disableFilter() error {
 	// Repeating an explicit off must not retry a suspended capture or replay
 	// another setting. An existing unsaved warning remains authoritative.
@@ -226,7 +231,11 @@ func (a *application) applyPreferences(next config.Config, explicitGeometry, per
 	// Preferences alone do not select a new source. In particular, a closed
 	// game must not be silently replaced by a different same-title window.
 	target := a.target
-	if needsSourceResolution(plan, len(selected) > 0) {
+	deferCapture := deferMissingCapture(plan, a.cfg, next, a.controllerPID != 0, len(selected) > 0,
+		win32.SameProcess(target.Handle, target.PID) && win32.CaptureSourceAllowed(target.Handle))
+	if deferCapture {
+		target = win32.Window{}
+	} else if needsSourceResolution(plan, len(selected) > 0) {
 		target, err = a.findTarget(next, selected)
 		if err != nil {
 			return err
@@ -256,7 +265,9 @@ func (a *application) applyPreferences(next config.Config, explicitGeometry, per
 	}
 	var candidate *capture.Capture
 	resolved := a.resolvedTransfer
-	if next.Mode == "full" && (plan.Capture || (resumingCapture && target.Handle != 0) || (activatingCapture && a.capture == nil)) {
+	if deferCapture {
+		resolved = ""
+	} else if next.Mode == "full" && (plan.Capture || (resumingCapture && target.Handle != 0) || (activatingCapture && a.capture == nil)) {
 		candidate, err = a.openCandidate(next, target)
 		if err != nil {
 			return err

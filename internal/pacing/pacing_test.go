@@ -96,19 +96,98 @@ func TestLateFrameDoesNotCatchUp(t *testing.T) {
 	if d := p.Delay(epoch.Add(44 * time.Millisecond)); d != 9*time.Millisecond {
 		t.Fatalf("missed deadlines caused a catch-up burst: %v", d)
 	}
-	// A late wake-up starts a fresh budget rather than shortening it to an old
-	// periodic target. Event processing and scheduler stalls count here too.
-	if d := p.Delay(epoch.Add(54 * time.Millisecond)); d != 0 {
+	// A stall beyond the jitter allowance starts a fresh budget.
+	if d := p.Delay(epoch.Add(58 * time.Millisecond)); d != 0 {
 		t.Fatalf("overdue frame returned negative/nonzero delay: %v", d)
 	}
-	p.Presented(epoch.Add(55 * time.Millisecond))
-	if d := p.Delay(epoch.Add(55 * time.Millisecond)); d != 9*time.Millisecond {
+	p.Presented(epoch.Add(59 * time.Millisecond))
+	if d := p.Delay(epoch.Add(59 * time.Millisecond)); d != 9*time.Millisecond {
 		t.Fatalf("late wake-up retained the old cadence: %v", d)
 	}
 }
 
-func TestCompatibilityCapIncludesSlowTransferWork(t *testing.T) {
-	interval := time.Second / 30
+func TestTimerWakeJitterDoesNotAccumulate(t *testing.T) {
+	for _, hz := range []int{32, 60, 120, 144, 240} {
+		period := time.Second / time.Duration(hz)
+		p := New(period, false)
+		now := epoch
+		for i := 0; i < hz*10; i++ {
+			// A small systematic oversleep (around 0.7 ms at 60 Hz) must
+			// not move the display phase by several frames every second.
+			late := time.Duration(i%3+1) * min(period/32, 500*time.Microsecond)
+			if i != 0 {
+				now = now.Add(p.Delay(now) + late)
+			}
+			if p.Delay(now) != 0 {
+				t.Fatal("late tick did not start")
+			}
+			if drift := now.Sub(epoch) - time.Duration(i)*period; drift < 0 || drift > late {
+				t.Fatalf("%d Hz frame %d: drift %v, jitter %v", hz, i, drift, late)
+			}
+			now = now.Add(period / 4)
+			p.Presented(now)
+		}
+	}
+}
+
+// A 1 ms late wake exceeds one eighth of a frame at 144 and 240 Hz.
+// Losing the original deadline on each such wake costs up to 46 FPS.
+func TestHighRefreshWaitCompensatesOneMillisecond(t *testing.T) {
+	for _, hz := range []int{144, 165, 240} {
+		period := time.Second / time.Duration(hz)
+		p := New(period, false)
+		now := epoch
+		for i := 0; i < hz*10; i++ {
+			late := time.Millisecond
+			if i%4 == 0 {
+				late = 0
+			}
+			now = now.Add(p.Delay(now) + late)
+			if p.Delay(now) != 0 || now.Sub(epoch) != time.Duration(i)*period+late {
+				t.Fatalf("%d Hz: frame %d started at %v", hz, i, now.Sub(epoch))
+			}
+			now = now.Add(period / 3)
+			p.Presented(now)
+		}
+	}
+}
+
+func TestCorrectionStopsAfterQuarterPeriodOrTwoMilliseconds(t *testing.T) {
+	for _, hz := range []int{32, 60, 75, 120, 144, 240, 360} {
+		period := time.Second / time.Duration(hz)
+		bound := min(period/4, 2*time.Millisecond)
+		for _, late := range []time.Duration{bound, bound + 1, 150 * time.Millisecond} {
+			p := New(period, false)
+			p.Delay(epoch)
+			p.Presented(epoch.Add(period / 3))
+			start := epoch.Add(period + late)
+			if p.Delay(start) != 0 {
+				t.Fatal("late frame delayed again")
+			}
+			work := period / 3
+			p.Presented(start.Add(work))
+			next := work + p.Delay(start.Add(work))
+			want := period
+			if late <= bound {
+				want -= late
+			}
+			if next != want || next < period*3/4 {
+				t.Fatalf("%d Hz: late %v, next frame in %v, want %v", hz, late, next, want)
+			}
+		}
+	}
+}
+
+func TestDisplayBudgetIncludesSlowTransferWork(t *testing.T) {
+	for _, fps := range []int{30, 32, 60, 75, 120, 144, 165, 240, 360} {
+		t.Run((time.Second / time.Duration(fps)).String(), func(t *testing.T) {
+			checkTransferBudget(t, time.Second/time.Duration(fps))
+		})
+	}
+}
+
+func checkTransferBudget(t *testing.T, interval time.Duration) {
+	t.Helper()
 	for _, work := range []time.Duration{
 		time.Millisecond, 20 * time.Millisecond, interval - time.Nanosecond,
 		interval, interval + time.Nanosecond, 34 * time.Millisecond,
@@ -135,7 +214,7 @@ func TestCompatibilityCapIncludesSlowTransferWork(t *testing.T) {
 }
 
 func TestIrregularWorkAndWakeupsKeepCapWithoutExtraSleep(t *testing.T) {
-	interval := time.Second / 30
+	interval := time.Second / 60
 	p := New(interval, false)
 	now := epoch
 	// Deterministic transfer spikes, brief frames and late message-loop wakes.
@@ -219,11 +298,11 @@ func TestInvalidIntervalUsesDefault(t *testing.T) {
 // These benchmarks advance a virtual clock: simulated-fps describes scheduling
 // policy under a fixed frame cost, not measured WGC/driver/game throughput.
 func BenchmarkCompatibilityTimer(b *testing.B) {
-	for _, work := range []time.Duration{20 * time.Millisecond, 34 * time.Millisecond, 67 * time.Millisecond} {
+	for _, work := range []time.Duration{5 * time.Millisecond, 16 * time.Millisecond, 20 * time.Millisecond, 34 * time.Millisecond, 67 * time.Millisecond} {
 		b.Run(work.String(), func(b *testing.B) {
 			var elapsed time.Duration
 			for n := 0; n < b.N; n++ {
-				p := New(time.Second/30, false)
+				p := New(time.Second/60, false)
 				now := epoch
 				for frame := 0; frame < 301; frame++ {
 					now = now.Add(p.Delay(now))

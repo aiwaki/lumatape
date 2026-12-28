@@ -2,10 +2,10 @@
 
 [Русский](README.md) · **English**
 
-**Historical source, not the current product UI.** LumaTape now uses only a native
-Tauri tray, with no application window, WebView or frontend build. This directory
-retains the previous panel and its browser demo for development and comparison.
-The behavior described below belongs to that archived panel.
+**Archive.** LumaTape ships a native Tauri tray menu and a WebView2 settings
+window. The current settings UI lives in [tray-assets](../tray-assets).
+This directory keeps the earlier panel and its browser demo for comparison.
+The rest of this page describes the archived panel.
 
 The panel uses React 19 + TypeScript + Vite 8 + Tailwind CSS 4 and shadcn/ui
 components from the official registry. It previously ran inside a Tauri shell;
@@ -72,8 +72,8 @@ The single Off action cancels pending operations and restores owned window and
 display changes through the emergency IPC barrier. Native emergency shortcuts
 remain available. Shape, format and compatibility controls live in Settings.
 A disabled legacy monitor profile is preserved but is not the default
-game target. Full Auto selects GPU or CPU with a frame-rate cap; the actual backend remains
-visible in diagnostics. Unavailable backends cannot be selected.
+game target. Full Auto selects GPU or CPU. Diagnostics show the active
+backend. Unavailable backends cannot be selected.
 Fatal engine events are terminal until explicit reconnection; late status replies
 cannot clear the error. Exact HWND/PID/process-creation source strings are kept.
 

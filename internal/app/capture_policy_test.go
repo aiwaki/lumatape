@@ -8,24 +8,31 @@ import (
 	"github.com/aiwaki/lumatape/internal/platform/capture"
 )
 
-func TestCompatibilityPacingIsExplicitAndCapped(t *testing.T) {
+func TestCompatibilityTransferIsExplicit(t *testing.T) {
 	c := config.Default()
 	c.Mode = "full"
-	if compatibilityCapture(c) || captureTransfer(c) != capture.TransferGPU || presentationInterval(c, 144) != time.Second/144 {
-		t.Fatal("default Full silently enabled CPU transfer or changed GPU pacing")
+	if compatibilityCapture(c) || captureTransfer(c) != capture.TransferGPU {
+		t.Fatal("default Full silently enabled CPU transfer")
 	}
 	c.Capture.Transfer = config.TransferCompatibility
-	for _, hz := range []uint32{0, 1, 30, 60, 144, 1000, 1001} {
-		if !compatibilityCapture(c) || captureTransfer(c) != capture.TransferCompatibility || presentationInterval(c, hz) != time.Second/30 {
-			t.Fatalf("compatibility not capped at 30 FPS for %d Hz", hz)
-		}
-	}
-	if presentationInterval(c, 20) != time.Second/20 {
-		t.Fatal("compatibility exceeded slower monitor refresh")
+	if !compatibilityCapture(c) || captureTransfer(c) != capture.TransferCompatibility {
+		t.Fatal("explicit CPU transfer ignored")
 	}
 	c.Mode = "overlay"
-	if compatibilityCapture(c) || presentationInterval(c, 144) != time.Second/144 {
-		t.Fatal("stored CPU preference changed Lightweight pacing")
+	if compatibilityCapture(c) {
+		t.Fatal("stored CPU preference enabled capture in Lightweight")
+	}
+}
+
+func TestAllTransfersFollowDisplayRefresh(t *testing.T) {
+	for _, mode := range []struct{ hz, want uint32 }{
+		{0, 60}, {1, 60}, {20, 20}, {30, 30}, {32, 32}, {50, 50}, {59, 59},
+		{60, 60}, {75, 75}, {120, 120}, {144, 144}, {165, 165}, {240, 240}, {360, 360}, {1000, 1000}, {1001, 60},
+	} {
+		got := presentationInterval(mode.hz)
+		if got != time.Second/time.Duration(mode.want) {
+			t.Fatalf("display at %d Hz: interval %v, want %d FPS", mode.hz, got, mode.want)
+		}
 	}
 }
 

@@ -19,7 +19,11 @@ go build -o lumatape-testcard.exe ./cmd/lumatape-testcard
 GOOS=windows GOARCH=amd64 go build -o lumatape-testcard.exe ./cmd/lumatape-testcard
 ```
 
-The default client area is **960×720 physical pixels (4:3)**, in a bordered, resizable window. The 1280×1024 example is deliberately **5:4**. The source requires Windows 10 1703+ for DPI v2; the full LumaTape capture application requires a newer Windows version. It uses standard Win32/GDI only, with cached fonts and a backbuffer recreated on resize. A `WM_TIMER` message requests updates approximately every 16 ms; object motion uses elapsed monotonic time, not frame count. This is not a frame-rate or latency benchmark.
+The default client area is **960×720 physical pixels (4:3)**, in a bordered, resizable window. The 1280×1024 example is deliberately **5:4**. The source requires Windows 10 1703+ for DPI v2; the full LumaTape capture application requires a newer Windows version. It uses standard Win32/GDI only, with cached fonts and a backbuffer recreated on resize. A `WM_TIMER` message requests updates approximately every 14 ms; object motion uses elapsed monotonic time, not frame count. This is not a frame-rate or latency benchmark.
+
+`--capture-smoke` lets the helper pause and resume animation. In this mode, the test card exposes the number of successful `BitBlt` calls through the `LumaTape.TestCard.Paints.v1` window property. The property is absent until the first paint. Divide the change in this count by elapsed seconds to measure source paint rate separately from capture and presentation rates.
+
+For a 144 Hz test, run `.\lumatape-testcard.exe --capture-smoke --smoke-fps 240`. A private timer targets 240 paints per second. Check the counter above for the actual rate. The option accepts 1–500 and leaves the display refresh rate and system timer resolution unchanged. Omit it or use 0 to keep the default `WM_TIMER` behavior.
 
 `--color-field` adds static colored midtones for inspecting VHS noise and chroma. The normal live timer and moving square remain available; compare the static regions when evaluating separately captured images. The root `Try-VHS.cmd` launcher selects this view and the stronger VHS Tape preset in explicit Full CPU compatibility, using a separate demo profile.
 

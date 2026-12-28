@@ -26,6 +26,7 @@ int main() {
     };
     if (!check(vhs_capture_abi_version() == 1, "ABI version")) return 1;
     VhsCapture* capture = nullptr;
+    if (!check(vhs_capture_interval_us(nullptr) == -1, "null handle has no WGC interval")) return 1;
     std::array<char, 256> error{};
     if (!check(vhs_capture_close(&capture, error.data(), static_cast<uint32_t>(error.size())) == 1,
         "close a null handle") || !check(capture == nullptr, "close preserves null")) return 1;

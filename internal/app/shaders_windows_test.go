@@ -4,12 +4,13 @@ package app
 
 import (
 	"errors"
+	"strings"
+	"testing"
+
 	"github.com/aiwaki/lumatape/internal/config"
 	"github.com/aiwaki/lumatape/internal/platform/capture"
 	"github.com/aiwaki/lumatape/internal/platform/win32"
 	"github.com/aiwaki/lumatape/internal/render"
-	"strings"
-	"testing"
 )
 
 func TestMissingShaderRejectedBeforeNativeMutations(t *testing.T) {
@@ -49,11 +50,11 @@ func TestResolvedAutoPreservesPreferenceAndCPUPacing(t *testing.T) {
 	c.Capture.Transfer = config.TransferAuto
 	a := &application{cfg: c, resolvedTransfer: config.TransferCompatibility}
 	resolved := a.resolvedConfig()
-	if !compatibilityCapture(resolved) || presentationInterval(resolved, 144) != presentationInterval(resolved, 30) || a.cfg != c {
-		t.Fatal("autoCPU resolution mutated preference or omitted cap")
+	if !compatibilityCapture(resolved) || captureTransfer(resolved) != capture.TransferCompatibility || a.cfg != c {
+		t.Fatal("auto CPU resolution mutated preference or selected the wrong transfer")
 	}
 	a.cfg.Capture.Transfer = config.TransferGPU
-	if compatibilityCapture(a.resolvedConfig()) {
+	if compatibilityCapture(a.resolvedConfig()) || captureTransfer(a.resolvedConfig()) != capture.TransferGPU {
 		t.Fatal("stale resolution overrode GPU pin")
 	}
 }

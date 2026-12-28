@@ -74,10 +74,15 @@ sufficient. This path includes a GPU copy and is not described as zero-copy.
 Full CPU compatibility uses WGC → D3D11 staging → nonblocking Map → BGRA upload to
 OpenGL. There is at most one pending staging copy and a bounded pool of capture
 frames. Row pitch and GL unpack state are handled explicitly. Upload can still
-wait inside the driver. CPU submission is capped at 30 FPS, not guaranteed to
-sustain that rate. Timer pacing includes frame work in its interval rather than
-adding a full interval after rendering. Working VSync is not followed by a second
-wait, and a late frame does not create a burst of catch-up frames.
+wait inside the driver. Both transfer modes target the game display's refresh
+rate. The timer defaults to 60 Hz if Windows cannot report a valid rate.
+CPU transfer always uses the timer. GPU transfer uses it if VSync is unavailable,
+ineffective or disabled for diagnostics. The engine includes transfer and rendering in the
+frame budget. It keeps the original timer schedule when a wake is late by up
+to one quarter of a frame, at most 2 ms. Longer pauses restart the schedule.
+A private high-resolution timer handles the remaining wait.
+Windows messages can interrupt the wait. If the timer fails, the engine falls
+back to the ordinary message timeout. Working VSync skips the extra wait.
 
 The desktop application's Automatic setting tries GPU and allows CPU fallback only for
 classified interop failures. An explicit GPU selection does not silently fall
@@ -88,7 +93,8 @@ tray remains available with the presentation surface hidden.
 Freshness and geometry are checked before presentation. An empty WGC pool for a
 static window is distinct from a slow transfer: only a frame previously accepted
 fresh in that session can be reused, after native checks of the source, device,
-geometry and absence of a pending CPU copy. Its age is not reset. Source closure,
+and geometry. During a CPU copy, this also requires a newer WGC frame with the
+same crop and an age below 100 ms. Neither frame's age is reset. Source closure,
 capture loss and device errors do not permit continued display of an old texture.
 
 A stale frame is hidden immediately. Resuming after that failure requires at

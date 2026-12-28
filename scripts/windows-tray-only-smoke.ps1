@@ -127,7 +127,8 @@ public static class LumaTrayOnlyProbe {
   for(int i=0;i<count;i++){
    var text=new StringBuilder(2048);GetMenuStringW(menu,(uint)i,text,text.Capacity,0x400);
    uint state=GetMenuState(menu,(uint)i,0x400);IntPtr child=GetSubMenu(menu,i);
-   items.Add(new MenuItem{Position=i,ID=GetMenuItemID(menu,i),State=state,Text=text.ToString(),Separator=(state&0x800)!=0,Enabled=(state&3)==0,Checked=(state&8)!=0,Children=child==IntPtr.Zero?new List<MenuItem>():ReadMenu(child,depth+1)});
+   // For a submenu GetMenuState stores its item count in the high byte, overlapping MF_SEPARATOR.
+   items.Add(new MenuItem{Position=i,ID=GetMenuItemID(menu,i),State=state,Text=text.ToString(),Separator=child==IntPtr.Zero&&(state&0x800)!=0,Enabled=(state&3)==0,Checked=(state&8)!=0,Children=child==IntPtr.Zero?new List<MenuItem>():ReadMenu(child,depth+1)});
   }
   return items;
  }

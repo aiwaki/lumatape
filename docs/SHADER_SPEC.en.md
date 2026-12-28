@@ -69,7 +69,7 @@ sets intensity to 1.
 `coordinates: "preserve"` is the author's declaration that the shader preserves
 geometry, not a mathematical proof of click alignment. Actual curvature or
 movement requires `"warp"`, which cannot be enabled in **Accurate clicks** mode.
-Choose **Settings → Image distortion → Allow arbitrary distortion** for it.
+Choose **Screen → Scaling and aspect ratio → Image distortion → Allow arbitrary distortion** for it.
 Keyboard and mouse work in both modes; the latter allows image changes that can
 make a visible target differ from its clickable position. Check circles, text
 and edges in the test scene. Color changes, grain, scanlines and short local

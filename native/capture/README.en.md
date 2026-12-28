@@ -44,8 +44,8 @@ Compatibility retains at most one WGC frame while a staging copy is pending.
 busy GPU; a still-busy copy returns no frame or reuses the prior uploaded frame.
 The WGC frame stays checked out until the copy is ready. Row pitch is respected
 with `GL_UNPACK_ROW_LENGTH`; unpack/PBO and texture bindings are restored after
-the upload. The upload call itself can wait inside the driver. The host should
-cap this mode's FPS and display its transfer cost explicitly.
+the upload. The upload call itself can wait inside the driver. The host paces
+frames to the display refresh rate and measures transfer time separately.
 
 Each acquire uploads at most one compatibility image. When its entry Map
 completes a previous copy, the next copy may be submitted, but its Map/upload
@@ -62,6 +62,18 @@ zero transfer metrics. The acquire/release pairing remains required in both
 modes; compatibility uses a logical ownership guard instead of an NV lock.
 
 ## Telemetry
+
+Before starting Full capture, the bridge requests a 1 ms minimum update
+interval when Windows supports `GraphicsCaptureSession.MinUpdateInterval`.
+This lets WGC deliver frames more often than its default interval allows.
+The source, compositor and display pacing still determine actual frame rates.
+For a control run, launch the engine with `LUMATAPE_WGC_INTERVAL=system` to
+keep the system setting. This applies to both GPU and CPU transfer.
+
+The optional `vhs_capture_interval_us` export returns the session's pre-start
+readback in whole microseconds, including zero. A value of `-1` means no data
+is available. A value of `-2` means Windows rejected
+the interval request. Capture startup continues in either case.
 
 The optional `vhs_capture_get_telemetry_v1` export accepts the separate 136-byte
 `VhsCaptureTelemetryV1`; the existing ABI version, frame and stats layouts do
@@ -117,8 +129,13 @@ No performance or compatibility measurements are claimed by this source build.
 An empty WGC pool is normal: unchanged content may not produce new frames. The
 age of an already accepted texture therefore does not disable the effect by
 itself. The optional `vhs_capture_can_reuse_idle` export checks source identity,
-D3D11 device health, current geometry and absence of a pending CPU copy. The
-host reuses only a `serial` previously accepted fresh in the same session. Older
+D3D11 device health and current geometry. During CPU readback the previous
+texture may stay visible only if the incoming WGC frame is newer, matches the
+same crop and is less than 100 ms old. WGC timestamps can lead the local QPC
+clock in an RDP session. The check tolerates up to 40 ms of lead and starts the
+100 ms budget at the earlier of the WGC timestamp and the local submission time.
+Polling does not restart this interval.
+The host reuses only a `serial` previously accepted fresh in the same session. Older
 DLLs without this export retain the age limit for every frame.
 
 A newly received frame older than 500 ms is hidden. Automatic recovery needs

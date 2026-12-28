@@ -21,7 +21,7 @@ if not exist "%DEMO_DIR%" goto config_failed
 copy /Y "%~dp0examples\vhs-visible.json" "%DEMO_DIR%\config.json" >nul
 if errorlevel 1 goto config_failed
 
-echo Starting a visible VHS demo: Full compatibility, CPU transfer, up to 30 FPS.
+echo Starting a visible VHS demo: Full compatibility, CPU transfer at the display refresh rate when possible.
 echo Ctrl+Alt+F9 toggles the effect. Ctrl+Alt+F10 hides it immediately.
 echo Keep the test card focused. Exit LumaTape through its tray menu.
 echo Demo settings and log: "%DEMO_DIR%"

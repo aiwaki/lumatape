@@ -12,7 +12,7 @@ from pathlib import Path, PurePosixPath
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE = ('lumatape-engine.exe', 'lumatape-watchdog.exe', 'lumatape-testcard.exe', 'glfw3.dll', 'lumatape_capture.dll')
 CAPTURE_EXPORTS = frozenset('vhs_capture_' + name for name in (
-    'abi_version', 'open', 'open_ex', 'get_stats', 'acquire', 'can_reuse_idle', 'release', 'close'))
+    'abi_version', 'open', 'open_ex', 'get_stats', 'acquire', 'can_reuse_idle', 'interval_us', 'release', 'close'))
 NATIVE_NOTICES = ('GLFW-LICENSE.md', 'Go-LICENSE.txt', 'cppwinrt-LICENSE.txt', 'MSVC-STL-LICENSE.txt')
 
 
@@ -20,7 +20,7 @@ def check_capture_abi(path):
     """Read PE exports without loading code; reject outdated capture DLLs.
 
     The runtime can still open older ABI-v1 DLLs with reduced capabilities, but
-    a new distribution must contain the checked idle-frame reuse implementation.
+    new packages need both validated idle reuse and GPU interval readback.
 
     PE32+ layout: https://learn.microsoft.com/windows/win32/debug/pe-format
     This packaging check cannot replace executing the native ABI smoke test.
@@ -172,7 +172,9 @@ def copy_support_files(destination: Path, licenses: Path):
         dest = destination / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, dest)
-    for name in ('README.md', 'README.en.md', 'shaders/README.md', 'shaders/README.en.md', 'WINDOWS_VALIDATION.md', 'WINDOWS_VALIDATION.en.md', 'PARALLELS_SMOKE.md', 'PARALLELS_SMOKE.en.md', 'ARCHITECTURE.md', 'ARCHITECTURE.en.md', 'PRIOR_ART_AUDIT.md', 'PRIOR_ART_AUDIT.en.md', 'SHADER_SPEC.md', 'SHADER_SPEC.en.md', 'UPDATES.md', 'UPDATES.en.md', 'images/before-after.jpg', 'images/signal-strip.svg'):
+    for name in ('README.md', 'README.en.md', 'shaders/README.md', 'shaders/README.en.md', 'WINDOWS_VALIDATION.md', 'WINDOWS_VALIDATION.en.md', 'PARALLELS_SMOKE.md', 'PARALLELS_SMOKE.en.md', 'ARCHITECTURE.md', 'ARCHITECTURE.en.md', 'PRIOR_ART_AUDIT.md', 'PRIOR_ART_AUDIT.en.md', 'SHADER_SPEC.md', 'SHADER_SPEC.en.md', 'UPDATES.md', 'UPDATES.en.md',
+                 'images/before-after.jpg', 'images/signal-strip.svg',
+                 'images/game-ru.png', 'images/screen-ru.png', 'images/game-en.png', 'images/screen-en.png'):
         target = destination / 'docs' / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / 'docs' / name, target)

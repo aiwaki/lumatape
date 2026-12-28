@@ -48,6 +48,35 @@ func TestDisabledEffectDoesNotAskForSource(t *testing.T) {
 	}
 }
 
+func TestFormatAloneNeedsNoCaptureAndCannotPauseTheDisabledFilter(t *testing.T) {
+	// Only query the foreground HWND. No messages, resize or mode changes.
+	hwnd := win32.Foreground()
+	var pid uint32
+	syscall.NewLazyDLL("user32.dll").NewProc("GetWindowThreadProcessId").Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if hwnd == 0 || pid == 0 {
+		t.Skip("requires a desktop with an existing foreground window")
+	}
+	for _, method := range []string{"window", "system", "mask"} {
+		cfg := config.Default()
+		cfg.Mode, cfg.Enabled, cfg.Target.Kind = "full", false, "window"
+		cfg.Aspect.Enabled, cfg.Aspect.Method = true, method
+		a := &application{cfg: cfg, controllerPID: pid, target: win32.Window{Handle: hwnd, PID: pid}}
+		want := "disabled"
+		if method == "mask" {
+			want = "paused-settings"
+		}
+		if err := a.frame(); err != nil || a.phase != want || a.visible || a.capture != nil || a.cfg != cfg {
+			t.Fatalf("%s with settings foreground: phase=%q, err=%v", method, a.phase, err)
+		}
+		if method != "mask" {
+			a.controllerPID = 0
+			if err := a.frame(); err != nil || a.phase != "disabled" || a.visible || a.capture != nil || a.cfg != cfg {
+				t.Fatalf("%s with source foreground: phase=%q, err=%v", method, a.phase, err)
+			}
+		}
+	}
+}
+
 func TestSuspendedFailurePrecedesMissingSource(t *testing.T) {
 	cfg := config.Default()
 	cfg.Target.Kind, cfg.Enabled = "window", true

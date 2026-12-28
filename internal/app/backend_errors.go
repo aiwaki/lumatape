@@ -24,7 +24,7 @@ func gpuUnavailable(cause error, compatibilitySupported bool) *BackendUnavailabl
 		Message: locale.Text("Быстрый GPU-перенос недоступен в этом драйвере.", "Fast GPU transfer is unavailable with this driver.")}
 	if compatibilitySupported {
 		e.SuggestedBackend = "full-compatibility"
-		e.Message += locale.Text(" Для эффектов VHS и CRT выберите «Full · CPU (совместимость, до 30 кадров/с)».", " For VHS and CRT effects, choose “Full · CPU (compatibility, up to 30 FPS)”.")
+		e.Message += locale.Text(" Для эффектов VHS и CRT выберите «Full · CPU (совместимость)».", " For VHS and CRT effects, choose “Full · CPU (compatibility)”.")
 	} else {
 		e.Message += locale.Text(" В этом комплекте доступен Lightweight. Для Full CPU требуется обновлённый комплект LumaTape.", " This package supports Lightweight. Full CPU requires an updated LumaTape package.")
 	}

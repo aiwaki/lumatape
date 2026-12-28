@@ -11,7 +11,7 @@ import (
 func TestFrameMetricsWarmupAndPercentiles(t *testing.T) {
 	start := time.Unix(1_700_000_000, 0)
 	m := NewFrameMetrics(start)
-	m.Observe(start.Add(FrameMetricWarmup-time.Nanosecond), FrameMetricSample{CPUSubmitMS: 9000})
+	m.Observe(start.Add(FrameMetricWarmup-time.Nanosecond), FrameMetricSample{CPUSubmitMS: 9000, CaptureAvailable: true})
 	if got := m.Snapshot(); got.Frames != 0 || got.CPUSubmit.Count != 0 {
 		t.Fatal("warmup measurement leaked into summary")
 	}
@@ -19,14 +19,15 @@ func TestFrameMetricsWarmupAndPercentiles(t *testing.T) {
 		m.Observe(start.Add(FrameMetricWarmup+time.Duration(i-1)*time.Millisecond), FrameMetricSample{
 			CPUSubmitMS: float64(i), CPUWorkMS: float64(i * 2), GPUShaderMS: float64(i * 3),
 			TransferMS: float64(i * 4), FrameAgeMS: float64(i * 5), PresentIntervalMS: float64(i * 6),
-			GPUFresh: true, CaptureFresh: true, Presented: true,
+			AcquireMS: float64(i * 7), ReleaseMS: float64(i * 8), SwapMS: float64(i * 9),
+			GPUFresh: true, CaptureFresh: true, Presented: true, CaptureAvailable: true,
 		})
 	}
 	s := m.Snapshot()
 	if s.Frames != 100 || s.Capacity != 2048 || s.WarmupSeconds != 10 || math.Abs(s.WindowSeconds-.099) > 1e-9 {
 		t.Fatalf("unexpected summary metadata: %+v", s)
 	}
-	for i, got := range []MetricPercentiles{s.CPUSubmit, s.CPUWork, s.GPUShader, s.Transfer, s.FrameAge, s.PresentInterval} {
+	for i, got := range []MetricPercentiles{s.CPUSubmit, s.CPUWork, s.GPUShader, s.Transfer, s.FrameAge, s.PresentInterval, s.Acquire, s.Release, s.Swap} {
 		factor := float64(i + 1)
 		if got.Count != 100 || *got.P50 != 50*factor || *got.P95 != 95*factor || *got.P99 != 99*factor || *got.Max != 100*factor {
 			t.Fatalf("metric %d does not use nearest-rank percentiles: %+v", i, got)
@@ -49,18 +50,19 @@ func TestFrameMetricsFreshnessAndUnavailable(t *testing.T) {
 	m = NewFrameMetrics(start)
 	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -1} {
 		m.Observe(now, FrameMetricSample{CPUSubmitMS: v, CPUWorkMS: v, GPUShaderMS: v, TransferMS: v,
+			AcquireMS: v, ReleaseMS: v, SwapMS: v, CaptureAvailable: true,
 			FrameAgeMS: v, PresentIntervalMS: v, GPUFresh: true, CaptureFresh: true, Presented: true})
 	}
 	s = m.Snapshot()
-	for _, got := range []MetricPercentiles{s.CPUSubmit, s.CPUWork, s.GPUShader, s.Transfer, s.FrameAge, s.PresentInterval} {
+	for _, got := range []MetricPercentiles{s.CPUSubmit, s.CPUWork, s.GPUShader, s.Transfer, s.FrameAge, s.PresentInterval, s.Acquire, s.Release, s.Swap} {
 		if got.Count != 0 || got.P50 != nil || got.P95 != nil || got.P99 != nil || got.Max != nil {
 			t.Fatal("invalid measurements were included")
 		}
 	}
 	// Zero is a valid measured duration/age, but never a real present interval.
-	m.Observe(now, FrameMetricSample{GPUFresh: true, CaptureFresh: true, Presented: true})
+	m.Observe(now, FrameMetricSample{GPUFresh: true, CaptureFresh: true, Presented: true, CaptureAvailable: true})
 	s = m.Snapshot()
-	if s.CPUSubmit.Count != 1 || s.GPUShader.Count != 1 || s.Transfer.Count != 1 || s.FrameAge.Count != 1 || s.PresentInterval.Count != 0 {
+	if s.CPUSubmit.Count != 1 || s.GPUShader.Count != 1 || s.Transfer.Count != 1 || s.FrameAge.Count != 1 || s.PresentInterval.Count != 0 || s.Acquire.Count != 1 || s.Release.Count != 1 || s.Swap.Count != 1 {
 		t.Fatal("zero-duration availability is incorrect")
 	}
 }

@@ -1,11 +1,10 @@
 English · Русский: README.txt
 
-These fixtures are used only in the explicitly enabled browser demo of the
-archived panel (?demo=1). They are actual Mac CGL GLSL framebuffer readbacks
-with fixed intensity=100% and a fixed scene, not live Windows capture or a
-simulation of arbitrary slider values. The archived panel preview comes from
-the Go renderer. The current tray-only app has no embedded preview. CSS does
-not generate these images.
+The archived panel and the current settings window use these GLSL framebuffer
+readbacks of a fixed scene at 100% intensity, rendered with Mac CGL.
+Run sh desktop/scripts/export-samples.sh from the repository root to export
+the original and all five presets in three shapes as lossless WebP files in
+desktop/tray-assets/samples. Only the export step requires cwebp.
 
 Reproduce the source images with:
 LUMATAPE_SHADER_OUTPUT=artifacts/macos-ux-validation/regression sh scripts/validate-shaders-macos.sh

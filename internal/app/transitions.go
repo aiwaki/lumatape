@@ -29,6 +29,31 @@ func planTransition(current, next config.Config, explicitGeometry bool) (transit
 	return p, nil
 }
 
+// Only an idle desktop preference may outlive the selected HWND. A backend
+// change must never cause a title lookup to bind a replacement window.
+func deferMissingCapture(p transitionPlan, current, next config.Config, controlled, explicitSource, live bool) bool {
+	return controlled && !explicitSource && !live && p.Capture && !p.Source &&
+		!p.RestoreFormat && !p.ApplySystem && !p.ApplyWindow && next.Target.Kind == "window" &&
+		!current.Enabled && !next.Enabled && !current.Aspect.Enabled && !next.Aspect.Enabled
+}
+
+// The tray encodes a fresh desktop profile as overlay+auto until a window
+// has been chosen. Explicit Lightweight uses overlay+gpu. Keep CLI semantics.
+func toggleDraft(current config.Config, suspended, controlled, live bool) (config.Config, error) {
+	next := current
+	next.Enabled = suspended || !current.Enabled
+	if next.Enabled && controlled {
+		if next.Target.Kind != "window" || !live {
+			return current, fmt.Errorf(locale.Text("Сначала выберите окно игры в LumaTape.", "Select a game window in LumaTape first."))
+		}
+		next.Effects.Intensity = 1
+		if next.Mode == "overlay" && next.Capture.Transfer == config.TransferAuto {
+			next.Mode = "full"
+		}
+	}
+	return next, nil
+}
+
 // A source caption is lookup metadata, not window identity. The caller may set
 // sameWindow only after resolving and checking the live HWND/PID. Replanning
 // here keeps real source changes while a game's FPS/level title update cannot

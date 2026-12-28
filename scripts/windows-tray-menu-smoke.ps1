@@ -136,6 +136,13 @@ public sealed class LumaTrayMenuSmoke {
   for(int i=0;i<40;i++){Thread.Sleep(50);if(BoundPopup()!=IntPtr.Zero)return;}
   throw new Exception("Target tray popup did not appear within 2 seconds");
  }
+ // Only the localization test calls this. Keep standalone probes read-only
+ // unless a MenuPath was explicitly requested.
+ public void LeftButtonUp(){
+  if(BoundPopup()!=IntPtr.Zero)throw new Exception("Unexpected menu before tray left click");
+  ValidateOwner();
+  if(!PostMessageW(owner,6002,new UIntPtr(2),new IntPtr(0x202)))throw NativeError("Queue tray WM_LBUTTONUP");
+ }
  IntPtr MenuHandle(IntPtr popup){
   // MN_GETHMENU only reads the verified popup. Timeout prevents a hung UI thread
   // from blocking the helper. We never send this to another process/window.
@@ -157,7 +164,8 @@ public sealed class LumaTrayMenuSmoke {
    uint state=GetMenuState(menu,(uint)i,0x400);if(state==UInt32.MaxValue)throw new Exception("Native menu changed while reading item state");
    var text=new StringBuilder(4096);int copied=GetMenuStringW(menu,(uint)i,text,text.Capacity,0x400);if(copied>=text.Capacity-1)throw new Exception("Menu label exceeds 4094 characters");
    IntPtr child=GetSubMenu(menu,i);bool enabled=ancestorsEnabled&&(state&3)==0;
-   items.Add(new MenuItem{Position=i,ID=GetMenuItemID(menu,i),State=state,Text=text.ToString(),Label=LabelOf(text.ToString()),Submenu=Hex(child),Separator=(state&0x800)!=0,Enabled=enabled,Checked=(state&8)!=0,Children=child==IntPtr.Zero?new List<MenuItem>():ReadMenu(child,depth+1,enabled,visited)});
+   // For a submenu GetMenuState stores its item count in the high byte, overlapping MF_SEPARATOR.
+   items.Add(new MenuItem{Position=i,ID=GetMenuItemID(menu,i),State=state,Text=text.ToString(),Label=LabelOf(text.ToString()),Submenu=Hex(child),Separator=child==IntPtr.Zero&&(state&0x800)!=0,Enabled=enabled,Checked=(state&8)!=0,Children=child==IntPtr.Zero?new List<MenuItem>():ReadMenu(child,depth+1,enabled,visited)});
   }
   return items;
  }

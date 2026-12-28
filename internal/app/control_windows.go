@@ -236,20 +236,25 @@ func (a *application) executeControl(r control.Request) {
 		}
 		a.controlQuitID = r.ID
 		a.quit = true // acknowledgement is emitted by Run only after cleanup
-	case "toggle", "disable", "emergency", "restore", "confirm", "reload":
+	case "confirm":
+		var confirmation displayConfirmation
+		if err := control.DecodePayload(r.Payload, &confirmation); err != nil {
+			replyError("invalid_payload", err, nil)
+			return
+		}
+		a.controlMutationReply(r.ID, a.confirmDisplay(confirmation))
+	case "toggle", "disable", "emergency", "restore", "reload":
 		if !noPayload() {
 			return
 		}
 		var err error
 		switch r.Type {
 		case "toggle":
-			next := a.cfg
-			if a.suspended {
-				next.Enabled = true
-			} else {
-				next.Enabled = !next.Enabled
+			next, toggleErr := a.toggleDraft()
+			err = toggleErr
+			if err == nil {
+				err = a.ApplyDraft(next)
 			}
-			err = a.ApplyDraft(next)
 		case "disable":
 			err = a.disableFilter()
 		case "emergency":
@@ -257,18 +262,6 @@ func (a *application) executeControl(r control.Request) {
 		case "restore":
 			err = a.stopAndRestore()
 			err = errors.Join(err, a.save())
-		case "confirm":
-			if a.displaySession == nil || a.displayTerminalSeen {
-				err = errors.New(locale.Text("нет нового видеорежима для подтверждения", "no active display mode to confirm"))
-			} else {
-				err = a.displaySession.Confirm()
-				if err == nil {
-					a.confirmationDeadline = time.Time{}
-				} else {
-					err = errors.Join(err, a.restoreDisplay())
-					a.cfg.Aspect.Enabled = false
-				}
-			}
 		case "reload":
 			err = a.reload()
 		}
@@ -276,6 +269,22 @@ func (a *application) executeControl(r control.Request) {
 	default:
 		replyError("unknown_command", fmt.Errorf(locale.Text("команда %q не поддерживается", "unsupported command %q"), r.Type), nil)
 	}
+}
+
+func (a *application) confirmDisplay(confirmation displayConfirmation) error {
+	if a.displaySession == nil || a.displayTerminalSeen {
+		return errors.New(locale.Text("Нет нового видеорежима для подтверждения.", "No display change is pending."))
+	}
+	if err := confirmation.check(a.confirmationDeadline); err != nil {
+		return err
+	}
+	if err := a.displaySession.Confirm(); err != nil {
+		err = errors.Join(err, a.restoreDisplay())
+		a.cfg.Aspect.Enabled = false
+		return err
+	}
+	a.confirmationDeadline = time.Time{}
+	return nil
 }
 
 func (a *application) controlMutationReply(id string, err error) {

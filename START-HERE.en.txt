@@ -6,14 +6,13 @@ First launch
    For a portable copy, extract the entire ZIP and open lumatape.exe;
    keep the engine folder and all its files beside it.
 2. Open a game in windowed or borderless mode.
-3. Left- or right-click the LumaTape icon in the Windows notification
-   area and open Settings….
-4. Choose the game window and effect, then Turn on, and return to the game.
+3. Left-click the LumaTape icon by the Windows clock to open settings.
+   Right-click it for quick actions.
+4. Under Game, select a window and effect, then Turn on, and return to the game.
    Try VHS Tape for a first look.
 
-Quick actions remain in the tray. Settings open on demand; launching LumaTape
-again also opens them in the existing instance. Closing settings normally
-leaves the effect running.
+Launching LumaTape again opens settings in the existing instance.
+Closing settings normally leaves the effect running.
 If Windows hides the icon, open the notification area's overflow menu.
 The interface follows the Windows display language at launch:
 Russian for RU, English for other languages.
@@ -24,31 +23,32 @@ made by LumaTape. Quit closes the application.
 New-profile shortcuts:
   Ctrl+Shift+9: turn the effect on / off.
   Ctrl+Shift+0: emergency off and restore.
-Existing shortcuts are preserved; see them under Settings → Hotkeys.
+Existing shortcuts are preserved; see them under More → Hotkeys.
 
 Make the window 4:3
-In settings, choose Make window 4:3. LumaTape resizes the window once,
+Under Screen, choose Make window 4:3. LumaTape resizes the window once,
 without changing Windows resolution. If the game stretches the image,
-select 4:3 in the game too. Restore original format restores LumaTape's changes.
-System resolution is a separate option: after switching, choose Keep within
-15 seconds or Revert. Closing settings during confirmation cancels the
+select 4:3 in the game too. Restore undoes LumaTape's changes.
+To change the display resolution, expand Screen → Windows resolution.
+Choose Keep within 15 seconds or Revert. Closing settings during confirmation cancels the
 resolution change and turns the effect off.
 
 Try it without a game
-Tools → Test scene opens a test window. Select it under Game.
+Under Game, click Test scene and select the window that opens.
 F11 or Alt+Enter makes it fullscreen; Escape returns it to a window.
 
 Add your own effect
-Add effect from file… opens .lumatape.glsl.
+Under Game, select Add effect from file… and choose a .lumatape.glsl file.
 After validation, it appears in the menu; a failed import keeps the working effect.
 Examples and a ready-to-use AI prompt: docs/shaders/README.en.md.
 LumaTape itself makes no AI requests.
 
 Updates and help
-Tools → Check for updates… checks for a new version.
+If the updater is available, choose Tools → Check for updates….
 Installing an update requires confirmation. Update a ZIP copy by extracting
 a new package separately; settings are saved outside the application folder.
 Tools → Last error… shows the reason for a failure.
+Performance shows the rate of fresh captures and total presentations.
 Copy diagnostics copies text; you decide whether to send it.
 Settings and limitations: docs/README.en.md.
 Report a problem: https://github.com/aiwaki/lumatape/issues
@@ -59,5 +59,5 @@ Games must run in windowed or borderless mode; HDR and exclusive fullscreen
 are unsupported. Settings need Microsoft Edge WebView2 Runtime: the installer
 downloads it if needed; portable ZIP users should install it separately.
 Development tools are not required to run the app.
-This is a preview: it has been tested in Windows through Parallels; physical GPU
-support and real-game compatibility still need validation.
+This is a preview. Frame pacing on physical GPUs and compatibility with
+individual games still need testing.

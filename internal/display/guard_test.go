@@ -112,6 +112,9 @@ func TestConfirmedModeSurvivesDeadlineButRestoresOnExit(t *testing.T) {
 	if err := g.confirm(now.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
+	if err := g.confirm(g.deadline.Add(time.Second)); err != nil || d.state.Mode != targetMode {
+		t.Fatalf("late duplicate confirmation disturbed an accepted mode: %v, %v", err, d.state.Mode)
+	}
 	if finished, err := g.tick(now.Add(time.Hour)); finished || err != nil {
 		t.Fatalf("confirmed session stopped: %v", err)
 	}

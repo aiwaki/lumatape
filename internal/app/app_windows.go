@@ -54,14 +54,19 @@ type application struct {
 	frameCount, maxFrames               int
 	pacer                               *pacing.Pacer
 	pacingInterval                      time.Duration
+	refreshHz                           uint32
 	pacingDevice                        string
 	pacingCompatibility                 bool
+	gpuPacing                           string
+	wgcSystemDefault                    bool
+	pacingForcedTimer                   bool
 	compatibilityNotified               bool
 	transferStats                       capture.Stats
 	transferMetricsValid                bool
 	transferStatsSerial                 uint64
 	transferStatsObservedAt             time.Time
 	captureAcquireMS                    float64
+	captureReleaseMS, swapMS            float64
 	captureSlowLogs, captureWaitingLogs captureEventGate
 	snapshotPath                        string
 	snapshotAfter                       int
@@ -132,7 +137,8 @@ func Run(args []string) (err error) {
 	windowTitle := fs.String("window", "", "exact game window title")
 	monitor := fs.Int("monitor", -1, "whole-monitor Lightweight target index")
 	mode := fs.String("mode", "", "overlay or full")
-	transfer := fs.String("capture-transfer", "", "Full transfer: auto, gpu (CLI default), compatibility (CPU, at most 30 FPS)")
+	transfer := fs.String("capture-transfer", "", "Full transfer: auto, gpu (CLI default), compatibility (CPU)")
+	gpuPacing := fs.String("gpu-pacing", "auto", "diagnostic Full GPU pacing for this process only: auto or timer")
 	snapshot := fs.String("snapshot", "", "save one actual Full backbuffer PNG (explicit GPU readback for qualification)")
 	snapshotAfter := fs.Int("snapshot-after-frames", 60, "earliest completed frame count for a fresh Full snapshot")
 	list := fs.Bool("list", false, "list current physical monitors and windows")
@@ -182,6 +188,9 @@ func Run(args []string) (err error) {
 		}
 	} else if *headlessSettings || *controllerPID != 0 {
 		return errors.New("headless-settings/controller-pid require control-stdio")
+	}
+	if *gpuPacing != "auto" && *gpuPacing != "timer" {
+		return errors.New("--gpu-pacing must be auto or timer")
 	}
 	var logger *diagnostics.Logger
 	if !*list {
@@ -274,7 +283,7 @@ func Run(args []string) (err error) {
 	if e != nil {
 		return e
 	}
-	a := &application{cfg: c, configPath: *path, directory: filepath.Dir(exe), monitors: monitors, suspended: *disabled, maxFrames: *frames, start: time.Now()}
+	a := &application{cfg: c, gpuPacing: *gpuPacing, wgcSystemDefault: os.Getenv("LUMATAPE_WGC_INTERVAL") == "system", configPath: *path, directory: filepath.Dir(exe), monitors: monitors, suspended: *disabled, maxFrames: *frames, start: time.Now()}
 	running = a
 	a.control, a.controllerPID, a.previewDone = controller, uint32(*controllerPID), make(chan struct{}, 1)
 	a.windowRecoveryPath, a.windowRecoveryError = recoveryPath, recoveryErr
@@ -312,16 +321,17 @@ func Run(args []string) (err error) {
 			a.window.Close()
 		}
 	}()
-	a.pacingInterval = presentationInterval(c, 60)
+	a.pacingInterval = presentationInterval(0)
 	a.pacingCompatibility = compatibilityCapture(c)
+	a.pacingForcedTimer = forceGPUTimer(a.resolvedConfig(), a.gpuPacing)
 	vsync := false
-	if a.pacingCompatibility {
+	if a.pacingCompatibility || a.pacingForcedTimer {
 		a.api.DisableVSync()
 	} else {
 		vsync = a.api.ConfigureVSync()
 	}
 	a.pacer = pacing.New(a.pacingInterval, vsync)
-	a.record("pacing", map[string]any{"timer_fallback": a.pacer.UsingTimer(), "compatibility_cap": a.pacingCompatibility})
+	a.record("pacing", map[string]any{"timer_fallback": a.pacer.UsingTimer(), "cpu_transfer": a.pacingCompatibility, "gpu_timer_override": a.pacingForcedTimer})
 	if e = win32.OverlayStyles(a.window.HWND); e != nil {
 		return e
 	}
@@ -421,6 +431,8 @@ func Run(args []string) (err error) {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt)
 	defer signal.Stop(signals)
+	var frameWait win32.FrameWait
+	defer frameWait.Close()
 	for !a.quit && !a.window.ShouldClose() {
 		win32.PumpSettingsMessages(a.settings)
 		a.api.Poll()
@@ -494,7 +506,7 @@ func Run(args []string) (err error) {
 		}
 		if a.visible {
 			if delay := a.pacer.Delay(time.Now()); delay > 0 {
-				win32.WaitMessages(uint32((delay + time.Millisecond - 1) / time.Millisecond))
+				frameWait.Wait(delay)
 				continue // pump commands after any early message wakeup
 			}
 		}
@@ -733,22 +745,23 @@ func (a *application) refreshMonitors() error {
 	return nil
 }
 func (a *application) updatePacing(monitor win32.Monitor) {
-	refreshHz := uint32(60)
-	if mode, e := display.CurrentMode(monitor.Device); e == nil {
-		refreshHz = mode.RefreshHz
+	a.refreshHz = 0 // Unknown is distinct from a measured 60 Hz.
+	if mode, e := display.CurrentMode(monitor.Device); e == nil && mode.RefreshHz > 1 && mode.RefreshHz <= 1000 {
+		a.refreshHz = mode.RefreshHz
 	}
-	interval := presentationInterval(a.resolvedConfig(), refreshHz)
+	interval := presentationInterval(a.refreshHz)
 	compatibility := compatibilityCapture(a.resolvedConfig())
-	if compatibility != a.pacingCompatibility {
+	forced := forceGPUTimer(a.resolvedConfig(), a.gpuPacing)
+	if compatibility != a.pacingCompatibility || forced != a.pacingForcedTimer {
 		vsync := false
-		if compatibility {
+		if compatibility || forced {
 			a.api.DisableVSync()
 		} else {
 			vsync = a.api.ConfigureVSync()
 		}
 		a.pacer = pacing.New(interval, vsync)
-		a.pacingCompatibility = compatibility
-		a.record("pacing", map[string]any{"timer_fallback": a.pacer.UsingTimer(), "compatibility_cap": compatibility})
+		a.pacingCompatibility, a.pacingForcedTimer = compatibility, forced
+		a.record("pacing", map[string]any{"timer_fallback": a.pacer.UsingTimer(), "cpu_transfer": compatibility, "gpu_timer_override": forced})
 	} else if interval != a.pacingInterval || monitor.Device != a.pacingDevice {
 		a.pacer.SetInterval(interval)
 	}
@@ -801,6 +814,14 @@ func (a *application) frame() error {
 			return nil
 		}
 	}
+	// Window and display changes live independently of the filter. With only
+	// OS geometry active, keep tracking source loss and the restoration lease,
+	// but never capture the game or report a focus pause. A mask needs pixels.
+	if !a.cfg.Enabled && a.cfg.Aspect.Method != "mask" {
+		a.hide()
+		a.setPhase("disabled", locale.Text("Эффект выключен", "Effect disabled"))
+		return a.closeCapture()
+	}
 	if a.captureRecovery.Status().State == "blocked" {
 		a.hideForCaptureRecovery()
 		return a.finishCaptureRecoveryPause()
@@ -819,7 +840,7 @@ func (a *application) frame() error {
 	if e != nil {
 		return e
 	}
-	if m.Device != a.pacingDevice || compatibilityCapture(a.resolvedConfig()) != a.pacingCompatibility {
+	if m.Device != a.pacingDevice || compatibilityCapture(a.resolvedConfig()) != a.pacingCompatibility || forceGPUTimer(a.resolvedConfig(), a.gpuPacing) != a.pacingForcedTimer {
 		a.updatePacing(m)
 	}
 	source := m.Bounds
@@ -896,7 +917,7 @@ func (a *application) frame() error {
 			a.record("capture_opened", map[string]any{"requested_transfer": a.cfg.Capture.Transfer, "transfer": a.resolvedTransfer})
 			if compatibilityCapture(a.resolvedConfig()) && !a.compatibilityNotified {
 				a.compatibilityNotified = true
-				a.issue(locale.Text("Full · совместимость", "Full · compatibility"), locale.Text("Выбран перенос кадров через CPU, до 30 кадров/с. В статусе и журнале отдельно измеряются перенос и возраст кадра.", "CPU frame transfer selected, up to 30 FPS. Transfer time and frame age are measured separately in status and logs."))
+				a.issue(locale.Text("Full · совместимость", "Full · compatibility"), locale.Text("Кадры передаются через CPU. Частота зависит от монитора и скорости копирования.", "Frames are transferred via the CPU. Frame rate depends on display refresh and copy speed."))
 			}
 		}
 		var ready bool
@@ -907,7 +928,7 @@ func (a *application) frame() error {
 		a.captureAcquireMS = float64(acquireElapsed.Nanoseconds()) / 1e6
 		// Snapshot completed-transfer stats before the stale branch can reject
 		// this image. Otherwise the most useful slow transfer disappears from logs.
-		if e == nil && ready && captured.Updated != 0 {
+		if e == nil && ready && captured.Updated != 0 && a.capture.Transfer() == capture.TransferCompatibility {
 			stats, err := a.capture.Stats()
 			if err != nil {
 				a.recordAcquireDiagnostics(captured, ready, acquireElapsed, err)
@@ -958,7 +979,10 @@ func (a *application) frame() error {
 	}
 	release := func() error {
 		if full {
-			return a.capture.Release()
+			started := time.Now()
+			err := a.capture.Release()
+			a.captureReleaseMS = float64(time.Since(started)) / float64(time.Millisecond)
+			return err
 		}
 		return nil
 	}
@@ -1033,10 +1057,12 @@ func (a *application) frame() error {
 		return a.finishCaptureRecoveryPause()
 	}
 	// The first complete valid buffer is prepared before the surface is shown.
+	swapStarted := time.Now()
 	if e = a.window.Swap(); e != nil {
 		return e
 	}
 	presentedAt := time.Now()
+	a.swapMS = float64(presentedAt.Sub(swapStarted)) / float64(time.Millisecond)
 	if full {
 		// SwapBuffers can block inside the driver. Recheck before showing the
 		// surface or renewing cursor projection after that native call returns.
@@ -1051,11 +1077,6 @@ func (a *application) frame() error {
 		if !a.captureFrameUsable(captured, false, time.Duration(captured.Age100ns)*100*time.Nanosecond+checkedAt.Sub(capturedAt), checkedAt, idleReuse && checkedAt.Sub(capturedAt) <= captureMaxAge) {
 			return a.finishCaptureRecoveryPause()
 		}
-	}
-	a.observeFrameMetrics(presentedAt, captured, full, wroteSnapshot)
-	if a.pacer.Presented(presentedAt) {
-		a.api.DisableVSync()
-		a.record("pacing_fallback", "VSync did not pace eight consecutive frame intervals; using message-aware deadlines with swap interval 0")
 	}
 	// Publish only the successfully swapped image transform. The independent
 	// worker handles the cursor at its own cadence and restores it on lease loss.
@@ -1082,6 +1103,11 @@ func (a *application) frame() error {
 	}
 	if full {
 		a.captureFramePresented(captured, time.Now())
+	}
+	a.observeFrameMetrics(presentedAt, captured, full, wroteSnapshot)
+	if a.pacer.Presented(presentedAt) {
+		a.api.DisableVSync()
+		a.record("pacing_fallback", "VSync did not pace eight consecutive frame intervals; using message-aware deadlines with swap interval 0")
 	}
 	if a.sourceMotionPaused {
 		a.sourceMotionPaused = false
@@ -1110,7 +1136,9 @@ func (a *application) frame() error {
 			transferBytes = a.transferStats.BytesPerFrame
 		}
 		data := map[string]any{"cpu_submit_ms": a.cpuMS, "frame_cpu_work_ms": a.cpuWorkMS, "gpu_shader_ms": gpu, "gpu_observed_at": a.gpuObservedAt, "capture_age_ms": age, "mode": a.cfg.Mode, "capture_transfer": a.resolvedConfig().Capture.Transfer, "requested_transfer": a.cfg.Capture.Transfer, "cpu_transfer_ms": cpuTransfer, "readback_wait_ms": readbackWait, "upload_call_ms": uploadCall, "transfer_bytes": transferBytes, "dropped": captured.Dropped, "source_serial": captured.Serial, "source_updated": captured.Updated != 0, "output_w": w, "output_h": h}
+		data["swap_ms"] = a.swapMS
 		if full {
+			data["release_ms"] = a.captureReleaseMS
 			for key, value := range a.captureObservation(captured, true) {
 				data[key] = value
 			}

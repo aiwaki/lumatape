@@ -95,14 +95,16 @@ the ICO in the executables; it does not redraw the icon.
 
 ## Native menu and capture capability
 
-Left and right click open the same Windows menu. It contains the actual status,
+Left-click opens settings. Right-click opens the Windows menu with the actual status,
 one **Turn on / Turn off** action, **Game**, **Effect**,
 **Add effect from file…**, **Settings…**,
 **Tools**, and **Quit**. **Keep display mode** appears only while a display
 change awaits confirmation. **Settings…** opens a local window for game, effect
-and format choices with performance readings. There is no embedded preview,
-intensity slider, parameter editor or second Stop action.
-The OS controls menu appearance.
+and format choices with performance readings. Each built-in Full preset includes
+a sample for each of the three screen shapes. **Compare** shows the original
+and processed frame side by side. Settings loads local WebP files from
+`tray-assets/samples` without capturing the game. Use the test scene for custom
+shaders and Lightweight. The OS controls menu appearance.
 
 **Game** lists concrete windows. IDs encode HWND, PID and process creation
 identity instead of titles or positions. Duplicate titles are disambiguated;
@@ -111,8 +113,10 @@ replaces a closed source with another same-title window. Full-monitor capture
 remains unsupported. Whole-monitor selection for Lightweight is available only
 in the separate legacy/CLI application; the new tray selects game windows.
 
-**Settings** provides screen shape, 4:3/display choice, processing and additional
-controls for distortion, scale, source DAR and hotkey profiles. Selections apply
+**Game** groups window, effect and screen shape controls. **Screen** covers
+format, resolution, scaling, distortion and DAR. **Performance** shows processing
+mode, new frames and total presentations including repeats. **More** contains
+hotkeys, autostart, the effects folder and updates. Selections apply
 immediately, without a form draft. Invalid combinations are disabled.
 **Make window 4:3** resizes the client area once, fitting the window into the
 monitor's work area with borders and DPI accounted for. The transaction verifies
@@ -128,8 +132,8 @@ state after successful restoration; closing during confirmation performs an
 emergency off. Masking is not offered; its old profiles and recovery records
 remain readable.
 
-For a curved screen with a mouse, choose **Settings → Image distortion →
-Accurate clicks** and **Settings → Screen shape → Curved CRT**, with Full Auto,
+For a curved screen with a mouse, choose **Screen → Scaling and aspect ratio → Image distortion →
+Accurate clicks** and **Game → Screen shape → Curved CRT**, with Full Auto,
 GPU or compatible CPU processing. The built-in screen shape projects the system
 cursor onto the curved image while leaving Windows cursor coordinates, mouse
 events, Raw Input and capture unchanged. Flat and rounded shapes keep their
@@ -151,7 +155,7 @@ filter enabled state otherwise survive effect changes. The existing saved
 shader parameter values survive reselecting the same immutable asset.
 
 New profiles use Auto and Ctrl+Shift+9 / Ctrl+Shift+0. Existing manual modes and
-bindings are retained. **Settings → Hotkeys** offers that pair and
+bindings are retained. **More → Hotkeys** offers that pair and
 Ctrl+Alt+F9 / Ctrl+Alt+F10; an existing custom pair is shown and retained until
 another profile is explicitly selected. There is no custom key recorder in the
 tray. Go registers the replacement pair transactionally. **Tools → Test keyboard shortcuts…** reports registration separately from commands actually
@@ -161,8 +165,8 @@ Auto tries GPU first and permits CPU only for classified interop failures.
 Missing prerequisites are detected in the current GL context. Even when all
 prerequisites are present, support remains unconfirmed until a successful capture Open. Generic source,
 device or HDR failures are not fallback reasons. Actual backend and requested
-transfer are distinct. CPU submission is capped at 30 FPS; this is not a promise
-of sustained frame rate or game latency. Settings distinguish newly captured
+transfer are distinct. Both transfer modes target the refresh rate of
+the display showing the game. Settings distinguish newly captured
 image rate from repeated presentation of the same frame. Current and previous
 readings carry separate validity state and observation time. Timer pacing
 includes frame work in the interval, without a full extra wait after rendering.
@@ -184,7 +188,7 @@ sandbox.
 The host may select a successfully imported shader when a source is already
 selected and controls are compatible, preserving enabled state. Import before
 game selection still saves the asset and explains the next step. A `warp`
-shader is saved but remains unselected until **Settings → Image distortion →
+shader is saved but remains unselected until **Screen → Scaling and aspect ratio → Image distortion →
 Allow arbitrary distortion** is explicitly chosen. The host does not silently switch
 input modes. An AI prompt example is in the [shader guide](../../docs/shaders/README.en.md),
 not in the menu. The user sends it to an AI and saves the returned file. There is no code-paste editor or
@@ -225,10 +229,13 @@ emergency cannot restore stale menu state. If a refresh fails, stale
 editable state is discarded and the emergency action remains reachable. Runtime
 reasons and operation failures are available through **Tools → Last error…**.
 
-The WebView exposes only `settings_snapshot` and `settings_action`. The latter
-accepts an allowed action ID, emergency sequence, cancellation epoch and, for
-display confirmation, a token for that specific change. It calls shared `execute`,
-not a generic engine RPC. The capability is restricted to the local `main` window;
+The WebView calls only `settings_snapshot` and `settings_action`. Each command
+includes the emergency sequence, cancellation epoch and selected window ID
+(`expectedSource`). If the tray has switched to another window, the host rejects
+stale requests to start the effect or change the aspect ratio. Turning off and
+restoring remain available even after the game closes. Confirming a display
+change also requires its token. Commands go through the shared `execute` handler.
+The capability is restricted to the local `main` window;
 CSP and navigation exclude remote pages. There are no direct shell, filesystem
 or updater permissions. Intent is captured before awaits and checked again before
 application. Closing cancels pending continuations. A pending-display marker is

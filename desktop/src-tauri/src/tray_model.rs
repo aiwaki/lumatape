@@ -291,6 +291,13 @@ fn validate_config(c: &Value) -> Result<(), String> {
     }
     Ok(())
 }
+pub fn distortion_hint() -> &'static str {
+    text(
+        "На вкладке «Экран» раскройте «Масштаб и пропорции». В списке «Искажения изображения» выберите «Разрешить произвольные искажения». Клики могут смещаться.",
+        "On the Screen tab, expand Scaling and aspect ratio. Under Image distortion, select Allow arbitrary distortion. Clicks may no longer line up.",
+    )
+}
+
 fn combinations(c: &Value) -> Result<(), String> {
     let full = c["mode"] == "full";
     let window = c["target"]["kind"] == "window";
@@ -310,7 +317,11 @@ fn combinations(c: &Value) -> Result<(), String> {
         .into());
     }
     if exact && (c["aspect"]["scale"] != "fit" || c["aspect"]["source_dar"].as_f64() != Some(0.)) {
-        return Err(text("Для обрезки, растяжения и изменения пропорций выберите «Искажения изображения → Разрешить произвольные искажения». Клики могут не совпадать с изображением.", "To crop, stretch, or change the aspect ratio, choose Image distortion → Allow arbitrary distortion. Clicks may not match the image.").into());
+        let reason = text(
+            "Обрезка, растяжение и смена пропорций смещают изображение.",
+            "Cropping, stretching and changing the aspect ratio move the image.",
+        );
+        return Err(format!("{reason} {}", distortion_hint()));
     }
     if c["aspect"]["enabled"] == true && c["aspect"]["method"] == "window" && !window {
         return Err(text("Сначала выберите окно игры.", "Select a game window first.").into());
@@ -332,7 +343,7 @@ struct Snapshot<'a> {
     confirmation: bool,
 }
 impl<'a> Snapshot<'a> {
-    fn read(raw: &'a Value) -> Result<Self, String> {
+    fn read(raw: &'a Value, available: &[Value]) -> Result<Self, String> {
         let sequence = raw["emergency_sequence"]
             .as_u64()
             .ok_or_else(|| bad("emergency_sequence"))?;
@@ -383,13 +394,25 @@ impl<'a> Snapshot<'a> {
             Some(Value::String(s)) if !s.is_empty() => true,
             _ => return Err(bad("confirmation_deadline")),
         };
-        if let Some(source) = raw.get("source").filter(|s| !s.is_null()) {
-            source_key(source)?;
-        }
+        let selected = raw
+            .get("source")
+            .filter(|s| !s.is_null())
+            .map(source_key)
+            .transpose()?;
+        // A confirmed OS format can be active with the filter off. Preserve
+        // its Restore button and allow Power to start the filter on that same
+        // window. Without a live match, keep emergency restoration reachable.
+        let aspect = config["aspect"]["enabled"] == true;
+        let can_keep_format = aspect
+            && format
+            && changes_os_geometry(config)
+            && config["target"]["kind"] == "window"
+            && !matches!(phase, "waiting-source" | "source-closed" | "paused-stale")
+            && selected.is_some_and(|key| window_by_key(available, &key).is_some());
         let should_stop = config["enabled"] == true
-            || config["aspect"]["enabled"] == true
             || runtime_on
-            || format
+            || (aspect || format) && !can_keep_format
+            || phase == "error"
             || recovery
             || unsaved
             || confirmation;
@@ -401,6 +424,17 @@ impl<'a> Snapshot<'a> {
             confirmation,
         })
     }
+}
+fn changes_os_geometry(config: &Value) -> bool {
+    matches!(
+        config["aspect"]["method"].as_str(),
+        Some("window" | "system")
+    )
+}
+fn window_by_key<'a>(windows: &'a [Value], key: &str) -> Option<&'a Value> {
+    windows
+        .iter()
+        .find(|w| source_key(w).is_ok_and(|candidate| candidate == key))
 }
 fn source_key(source: &Value) -> Result<String, String> {
     let hwnd = string(source, "/hwnd")?;
@@ -536,7 +570,8 @@ pub fn plan(
     if parse_action(&action.id()).as_ref() != Some(action) {
         return Err(text("Неизвестная команда меню.", "Unknown menu command.").into());
     }
-    let state = Snapshot::read(snapshot)?;
+    let available = windows(sources)?;
+    let state = Snapshot::read(snapshot, available)?;
     if *action == Action::Power && state.should_stop {
         return plan(&Action::Off, snapshot, sources, shaders);
     }
@@ -547,7 +582,6 @@ pub fn plan(
         )
         .into());
     }
-    let available = windows(sources)?;
     let mut config = state.config.clone();
     let mut source = snapshot.get("source").filter(|s| !s.is_null()).cloned();
     match action {
@@ -562,18 +596,20 @@ pub fn plan(
             }
             config["enabled"] = json!(true);
             config["effects"]["intensity"] = json!(1);
-            if config["mode"] == "overlay" && config["capture"]["transfer"] == "auto" {
-                config["mode"] = json!("full");
-            }
         }
         Action::Source(key) => {
-            let chosen = available
-                .iter()
-                .find(|s| source_key(s).as_ref() == Ok(key))
+            let chosen = window_by_key(available, key)
                 .ok_or(text(
                     "Окно закрыто или изменилось. Подождите немного, снова откройте меню «Игра» и выберите окно.",
                     "The window closed or changed. Wait a moment, reopen the Game menu, and select a window again.",
                 ))?;
+            // A switch authorizes a new capture target, never a new resize
+            // or display mode. Treat a closed old source as a different one.
+            if changes_os_geometry(&config)
+                && source.as_ref().map(source_key).transpose()?.as_ref() != Some(key)
+            {
+                config["aspect"]["enabled"] = json!(false);
+            }
             config["target"] = json!({"kind":"window","monitor":0,"window_title":chosen["title"]});
             source = Some(chosen.clone());
         }
@@ -623,7 +659,11 @@ pub fn plan(
                     "The effect is no longer available. Import the file again.",
                 ))?;
             if shader["coordinates"] == "warp" && config["input_mode"] != "keyboard-gamepad" {
-                return Err(text("Этот шейдер смещает изображение. Выберите «Искажения изображения → Разрешить произвольные искажения». Клики могут не совпадать с изображением.", "This shader moves the image. Choose Image distortion → Allow arbitrary distortion. Clicks may not match the image.").into());
+                let reason = text(
+                    "Этот шейдер смещает изображение.",
+                    "This shader moves the image.",
+                );
+                return Err(format!("{reason} {}", distortion_hint()));
             }
             // Re-selecting the current immutable asset must preserve saved values.
             if config["shader"]["id"] != *id {
@@ -637,6 +677,11 @@ pub fn plan(
         }
         Action::Shape(shape) => config["screen"]["shape"] = json!(shape),
         Action::Format(method) => {
+            if method == "system" && config["target"]["kind"] != "window" {
+                return Err(
+                    text("Сначала выберите окно игры.", "Select a game window first.").into(),
+                );
+            }
             config["aspect"]["enabled"] = json!(method != "off");
             if method != "off" {
                 config["aspect"]["method"] = json!(method);
@@ -670,6 +715,13 @@ pub fn plan(
                 json!({"toggle":"Ctrl+Alt+F9","emergency":"Ctrl+Alt+F10"})
             };
         }
+    }
+    if (*action == Action::Power || matches!(action, Action::Shape(shape) if shape == "convex"))
+        && config["mode"] == "overlay"
+        && config["target"]["kind"] == "window"
+        && config["capture"]["transfer"] == "auto"
+    {
+        config["mode"] = json!("full");
     }
     validate_config(&config)?;
     combinations(&config)?;
@@ -710,7 +762,17 @@ pub fn plan(
         }
     }
     let restoring_format = *action == Action::Format("off".into());
+    // A profile may refer to a GPU that the current driver cannot use and
+    // a game that has already closed. Allow an explicit backend preference
+    // while idle. The engine must defer capture until a live window is chosen.
+    let idle_backend = matches!(action, Action::Backend(_))
+        && config["enabled"] == false
+        && config["aspect"]["enabled"] == false
+        && snapshot["runtime"]["enabled"] == false
+        && snapshot["runtime"]["format_active"] == false
+        && snapshot["runtime"]["surface_visible"] == false;
     let needs_live_source = !restoring_format
+        && !idle_backend
         && (*action == Action::Power
             || matches!(action, Action::Source(_))
             || config["enabled"] == true
@@ -720,9 +782,7 @@ pub fn plan(
     if config["target"]["kind"] == "window" {
         if let Some(selected) = &source {
             let key = source_key(selected)?;
-            let live = available
-                .iter()
-                .find(|s| source_key(s).as_ref() == Ok(&key));
+            let live = window_by_key(available, &key);
             if let Some(live) = live {
                 source = Some(live.clone());
             } else if needs_live_source {
@@ -758,9 +818,9 @@ pub fn plan(
 }
 
 pub fn build(snapshot: &Value, sources: &Value, shaders: &Value) -> Result<MenuModel, String> {
-    let state = Snapshot::read(snapshot)?;
-    let c = state.config;
     let available = windows(sources)?;
+    let state = Snapshot::read(snapshot, available)?;
+    let c = state.config;
     let packs = descriptors(shaders)?;
     let builtins = presets(snapshot)?;
     let make = |action: Action, label: &str, checked: Option<bool>| Entry {
@@ -873,9 +933,10 @@ pub fn build(snapshot: &Value, sources: &Value, shaders: &Value) -> Result<MenuM
             checked: Some(true),
         });
     }
-    let backend = if c["mode"] == "full"
-        || c["capture"]["transfer"] == "auto" && c["target"]["kind"] == "window"
-    {
+    // The initial idle monitor target only stages the Automatic preference.
+    // Once a game is selected Power starts Full. An explicit Lightweight
+    // selection always clears "auto" in plan().
+    let backend = if c["mode"] == "full" || c["capture"]["transfer"] == "auto" {
         format!("full-{}", c["capture"]["transfer"].as_str().unwrap())
     } else {
         "overlay".into()
@@ -1060,10 +1121,7 @@ pub fn build(snapshot: &Value, sources: &Value, shaders: &Value) -> Result<MenuM
                     ("full-gpu", text("Только GPU", "GPU only")),
                     (
                         "full-compatibility",
-                        text(
-                            "Режим совместимости CPU · до 30 FPS",
-                            "CPU compatibility mode · up to 30 FPS",
-                        ),
+                        text("Режим совместимости CPU", "CPU compatibility mode"),
                     ),
                     (
                         "overlay",
@@ -1251,6 +1309,132 @@ mod tests {
         assert!(plan(&action, &s, &windows, &shaders).is_err());
     }
     #[test]
+    fn power_preserves_confirmed_window_and_system_formats_until_explicit_off() {
+        for method in ["window", "system"] {
+            let (mut s, sources, shaders) = fixture();
+            s["config"]["capture"]["transfer"] = json!("auto");
+            s["config"]["aspect"]["enabled"] = json!(true);
+            s["config"]["aspect"]["method"] = json!(method);
+            s["runtime"]["format_active"] = json!(true);
+            s["runtime"]["phase"] = json!("paused-settings");
+            let menu = build(&s, &sources, &shaders).unwrap();
+            assert!(!menu.wants_off, "{method}");
+            assert!(menu.power.enabled);
+            assert_eq!(menu.power.label, text("Включить", "Turn on"));
+            let on = plan(&Action::Power, &s, &sources, &shaders).unwrap();
+            assert_eq!(on.kind, "apply");
+            assert_eq!(on.payload["config"]["enabled"], true);
+            assert_eq!(on.payload["config"]["mode"], "full");
+            assert_eq!(on.payload["config"]["aspect"], s["config"]["aspect"]);
+            assert_eq!(on.payload["source"], s["source"]);
+            assert!(on.payload.get("reapply_window_format").is_none());
+            assert_eq!(
+                plan(&Action::Off, &s, &sources, &shaders).unwrap().kind,
+                "emergency"
+            );
+            s["config"] = on.payload["config"].clone();
+            assert_eq!(
+                plan(&Action::Power, &s, &sources, &shaders).unwrap().kind,
+                "emergency"
+            );
+        }
+    }
+
+    #[test]
+    fn system_resolution_requires_selecting_a_window_even_on_first_launch() {
+        let (mut s, sources, shaders) = fixture();
+        s["source"] = Value::Null;
+        s["config"]["target"] = json!({"kind":"monitor","monitor":0,"window_title":""});
+        s["config"]["capture"]["transfer"] = json!("auto");
+        let menu = build(&s, &sources, &shaders).unwrap();
+        let checked = menu
+            .settings
+            .iter()
+            .flat_map(|group| &group.entries)
+            .find(|e| e.id.starts_with("model:backend:") && e.checked == Some(true))
+            .unwrap();
+        assert_eq!(checked.id, "model:backend:full-auto");
+        assert!(!menu.power.enabled);
+        let change = Action::Format("system".into());
+        assert!(plan(&change, &s, &sources, &shaders).is_err());
+        let select = Action::Source(source_key(&sources["windows"][0]).unwrap());
+        let chosen = plan(&select, &s, &sources, &shaders).unwrap().payload;
+        s["config"] = chosen["config"].clone();
+        s["source"] = chosen["source"].clone();
+        assert!(plan(&change, &s, &sources, &shaders).is_ok());
+    }
+
+    #[test]
+    fn owned_geometry_always_has_an_exit_after_source_loss_or_failure() {
+        let (mut base, sources, shaders) = fixture();
+        base["config"]["aspect"]["enabled"] = json!(true);
+        base["config"]["aspect"]["method"] = json!("system");
+        base["runtime"]["format_active"] = json!(true);
+        for (field, value) in [
+            ("/runtime/phase", json!("error")),
+            ("/runtime/recovery_pending", json!(true)),
+            ("/runtime/unsaved", json!(true)),
+            ("/source", Value::Null),
+            ("/source/process_created", json!("101")),
+            ("/confirmation_deadline", json!("2026-10-11T00:00:15Z")),
+        ] {
+            let mut s = base.clone();
+            *s.pointer_mut(field).unwrap() = value;
+            let menu = build(&s, &sources, &shaders).unwrap();
+            assert!(menu.wants_off && menu.power.enabled, "{field}");
+            assert_eq!(
+                plan(&Action::Power, &s, &sources, &shaders).unwrap().kind,
+                "emergency"
+            );
+        }
+    }
+
+    #[test]
+    fn owned_geometry_follows_identity_not_captions() {
+        for method in ["window", "system"] {
+            let (mut s, mut sources, shaders) = fixture();
+            s["config"]["aspect"]["enabled"] = json!(true);
+            s["config"]["aspect"]["method"] = json!(method);
+            s["runtime"]["format_active"] = json!(true);
+            let choose = |s: &Value, sources: &Value| {
+                let action = Action::Source(source_key(&sources["windows"][0]).unwrap());
+                plan(&action, s, sources, &shaders).unwrap().payload
+            };
+            sources["windows"][0]["title"] = json!("Game — level 2");
+            let renamed = choose(&s, &sources);
+            assert_eq!(renamed["config"]["aspect"], s["config"]["aspect"]);
+            assert!(renamed.get("reapply_window_format").is_none());
+            sources["windows"][0] = s["source"].clone();
+            sources["windows"][0]["process_created"] = json!("101");
+            for old_source in [s["source"].clone(), Value::Null] {
+                s["source"] = old_source;
+                let changed = choose(&s, &sources);
+                assert_eq!(changed["config"]["aspect"]["enabled"], false, "{method}");
+                assert_eq!(changed["config"]["aspect"]["method"], method);
+                assert_eq!(changed["expected_config"], s["config"]);
+                assert_eq!(changed["source"], sources["windows"][0]);
+                assert!(changed.get("reapply_window_format").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn convex_before_power_resolves_window_auto_but_respects_explicit_lightweight() {
+        let (mut s, sources, shaders) = fixture();
+        let action = Action::Shape("convex".into());
+        assert!(plan(&action, &s, &sources, &shaders).is_err());
+        s["config"]["capture"]["transfer"] = json!("auto");
+        let next = plan(&action, &s, &sources, &shaders).unwrap();
+        assert_eq!(next.payload["config"]["mode"], "full");
+        assert_eq!(next.payload["config"]["screen"]["shape"], "convex");
+        for field in ["enabled", "input_mode", "effects", "target", "capture"] {
+            assert_eq!(next.payload["config"][field], s["config"][field]);
+        }
+        s["runtime"]["compatibility"]["state"] = json!("unavailable");
+        assert!(plan(&action, &s, &sources, &shaders).is_err());
+    }
+
+    #[test]
     fn stop_restores_for_filter_format_recovery_unsaved_and_confirmation() {
         let (s, windows, shaders) = fixture();
         for pointer in [
@@ -1428,6 +1612,51 @@ mod tests {
         assert!(plan(&Action::Format("mask".into()), &s, &windows, &shaders).is_err());
         assert!(plan(&Action::Power, &s, &windows, &shaders).is_err());
     }
+    #[test]
+    fn unavailable_gpu_and_closed_window_do_not_lock_backend_and_source_together() {
+        let (mut s, mut sources, shaders) = fixture();
+        s["config"]["mode"] = json!("full");
+        let choose_auto = Action::Backend("full-auto".into());
+        // A different window reused the title. No retargeting until an
+        // explicit source action, even if the old descriptor is still cached.
+        sources["windows"][0]["hwnd"] = json!("0xabcd");
+        let choose_window = Action::Source(source_key(&sources["windows"][0]).unwrap());
+        for old_source in [s["source"].clone(), Value::Null] {
+            s["source"] = old_source;
+            assert!(plan(&choose_window, &s, &sources, &shaders).is_err());
+            let menu = build(&s, &sources, &shaders).unwrap();
+            let entries = all_entries(&menu);
+            assert!(entries
+                .iter()
+                .any(|e| e.id == choose_auto.id() && e.enabled));
+            assert!(!entries
+                .iter()
+                .any(|e| e.id == "model:backend:full-gpu" && e.enabled));
+            let deferred = plan(&choose_auto, &s, &sources, &shaders).unwrap();
+            assert!(deferred.payload.get("source").is_none());
+            assert_eq!(deferred.payload["config"]["target"], s["config"]["target"]);
+            let mut repaired = s.clone();
+            repaired["config"] = deferred.payload["config"].clone();
+            assert!(plan(&Action::Power, &repaired, &sources, &shaders).is_err());
+            let explicit = plan(&choose_window, &repaired, &sources, &shaders).unwrap();
+            assert_eq!(explicit.payload["source"], sources["windows"][0]);
+            assert_eq!(explicit.payload["config"]["enabled"], false);
+        }
+        for path in [
+            "/config/enabled",
+            "/config/aspect/enabled",
+            "/runtime/enabled",
+            "/runtime/format_active",
+        ] {
+            let mut active = s.clone();
+            *active.pointer_mut(path).unwrap() = json!(true);
+            assert!(
+                plan(&choose_auto, &active, &sources, &shaders).is_err(),
+                "{path}"
+            );
+        }
+    }
+
     #[test]
     fn every_apply_keeps_cas_and_non_power_actions_do_not_reenable() {
         let (s, windows, shaders) = fixture();
@@ -1911,6 +2140,8 @@ mod tests {
         let en = with_language(Language::En, || {
             plan(&action, &snapshot, &sources, &shaders).unwrap_err()
         });
+        assert!(ru.contains("«Экран» раскройте «Масштаб и пропорции»"));
+        assert!(en.contains("Screen tab, expand Scaling and aspect ratio"));
         assert!(ru.contains("Разрешить произвольные искажения"));
         assert!(en.contains("Allow arbitrary distortion"));
         assert_eq!(snapshot, before);

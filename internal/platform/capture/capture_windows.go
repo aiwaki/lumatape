@@ -15,7 +15,7 @@ type Library struct {
 	dll                           *syscall.DLL
 	open, acquire, release, close *syscall.Proc
 	openEx, stats                 *syscall.Proc
-	telemetry                     *syscall.Proc
+	telemetry, intervalUS         *syscall.Proc
 	idleReuse                     *syscall.Proc
 }
 type Capture struct {
@@ -23,6 +23,7 @@ type Capture struct {
 	handle      uintptr
 	errorBuffer [2048]byte
 	transfer    Transfer
+	intervalUS  int32
 }
 
 func Load(dir string) (*Library, error) {
@@ -55,6 +56,7 @@ func Load(dir string) (*Library, error) {
 	// Additive ABI v1 exports. Older bridges still work in their GPU-only mode.
 	l.openEx, _ = dll.FindProc("vhs_capture_open_ex")
 	l.stats, _ = dll.FindProc("vhs_capture_get_stats")
+	l.intervalUS, _ = dll.FindProc("vhs_capture_interval_us")
 	l.telemetry, _ = dll.FindProc("vhs_capture_get_telemetry_v1")
 	l.idleReuse, _ = dll.FindProc("vhs_capture_can_reuse_idle")
 	if l.telemetry != nil && unsafe.Sizeof(TelemetryV1{}) != 136 {
@@ -90,8 +92,17 @@ func (l *Library) Open(hwnd uintptr, transfer Transfer) (*Capture, error) {
 		}
 		return nil, c.err("capture open")
 	}
+	c.intervalUS = -1
+	if l.intervalUS != nil {
+		value, _, _ := l.intervalUS.Call(c.handle)
+		c.intervalUS = int32(value)
+	}
 	return c, nil
 }
+
+// CaptureIntervalUS is the WGC minimum read back at open, not a measured FPS.
+// -1 denotes unsupported/unknown, -2 a failed request, 0 a valid system value.
+func (c *Capture) CaptureIntervalUS() int32 { return c.intervalUS }
 
 func (c *Capture) Transfer() Transfer { return c.transfer }
 

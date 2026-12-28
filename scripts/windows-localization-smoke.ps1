@@ -15,7 +15,7 @@ $profiles=Join-Path ([IO.Path]::GetTempPath()) ('LumaTape-localization-'+[Guid]:
 $menuHelper=Join-Path $PSScriptRoot 'windows-tray-menu-smoke.ps1'
 $inventoryHelper=Join-Path $PSScriptRoot 'windows-tray-only-smoke.ps1'
 $dialogHelper=Join-Path $PSScriptRoot 'windows-dialog-smoke.ps1'
-$report=[ordered]@{SchemaVersion=1;StartedAt=[DateTime]::UtcNow.ToString('o');Bundle=$bundlePath;Evidence=$evidence;Profiles=$profiles;Passed=$false;Runs=@();MenuMetadataEqual=$false;NativeIDsEqual=$null;NativeIDsUnique=$false;Error=$null;Scope='Native RU/EN menu and unconfigured-updater message inspection, child testcard caption, isolated profiles and owned cleanup. Not physical input, automatic system-language detection, network telemetry, or installed update qualification.'}
+$report=[ordered]@{SchemaVersion=1;StartedAt=[DateTime]::UtcNow.ToString('o');Bundle=$bundlePath;Evidence=$evidence;Profiles=$profiles;Passed=$false;Runs=@();MenuMetadataEqual=$false;NativeIDsEqual=$null;NativeIDsUnique=$false;Error=$null;Scope='Native RU/EN menu, local settings controls and unconfigured-updater message inspection, child testcard caption, isolated profiles and owned cleanup. Not physical input, automatic system-language detection, network telemetry, or installed update qualification.'}
 $run=$null;$ownedHost=$null;$ownedChildren=@();$ownDialog=$null
 function Pin-Process($process,[string]$path,[string]$role) {
  $null=$process.Handle
@@ -48,6 +48,23 @@ function Native-Menu([string]$name,[string[]]$path=@()) {
  $result=Read-JSON $file
  if(-not $result.Passed -or $result.HostCreatedFileTime.ToString() -ne $script:ownedHost.Created){throw 'Tray probe inspected a different host'}
  $result
+}
+function Wait-Settings($labels,[string]$entry) {
+ $where=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::TabItem)
+ for($attempt=0;$attempt -lt 50;$attempt++){
+  Assert-Own $script:ownedHost
+  $hwnd=[LumaLocaleCardProbe]::Settings($script:ownedHost.PID,$labels.Window)
+  if($hwnd -ne [IntPtr]::Zero){
+   $window=[Windows.Automation.AutomationElement]::FromHandle($hwnd)
+   if($window.Current.ProcessId -ne $script:ownedHost.PID){throw 'Settings window identity changed'}
+   $items=$window.FindAll([Windows.Automation.TreeScope]::Descendants,$where)
+   $names=@($items|ForEach-Object{$_.Current.Name})
+   $script:run[$entry]=[ordered]@{Title=$window.Current.Name;Tabs=$names}
+   if($window.Current.Name -ceq $labels.Window -and ($names -join '|') -ceq ($labels.Tabs -join '|')){return $hwnd}
+  }
+  Start-Sleep -Milliseconds 200
+ }
+ throw "Settings window or its localized tabs did not appear via $entry"
 }
 function Bind-Children {
  if($null -eq $script:ownedHost -or $script:ownedHost.Process.HasExited){return}
@@ -139,6 +156,7 @@ public static class LumaLocaleCardProbe {
  [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr h);
  [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr h);
  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
  [DllImport("user32.dll",SetLastError=true)] static extern bool PostMessageW(IntPtr h,uint m,UIntPtr w,IntPtr l);
  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool QueryFullProcessImageNameW(IntPtr p,uint flags,StringBuilder path,ref uint size);
  public static string ImagePath(IntPtr process){uint size=32768;var path=new StringBuilder((int)size);if(!QueryFullProcessImageNameW(process,0,path,ref size)||size==0)throw new Exception("Cannot read pinned process image: Win32 "+Marshal.GetLastWin32Error());return path.ToString();}
@@ -149,6 +167,23 @@ public static class LumaLocaleCardProbe {
  static void Verify(IntPtr h,uint pid){uint actual;GetWindowThreadProcessId(h,out actual);if(actual!=pid||Class(h)!="LumaTape.Native.TestCard")throw new Exception("Own card identity changed");}
  public static Card Read(uint pid){IntPtr h=Find(pid),b=GetDlgItem(h,1001);uint actual;GetWindowThreadProcessId(b,out actual);if(b==IntPtr.Zero||actual!=pid||GetParent(b)!=h||GetDlgCtrlID(b)!=1001||Class(b)!="Button")throw new Exception("Own fullscreen control identity mismatch");var r=new Card{HWND="0x"+h.ToInt64().ToString("x"),Title=Text(h),ButtonHWND="0x"+b.ToInt64().ToString("x"),ButtonText=Text(b)};Verify(h,pid);return r;}
  public static void Close(uint pid){IntPtr h=Find(pid);Verify(h,pid);if(!PostMessageW(h,0x10,UIntPtr.Zero,IntPtr.Zero))throw new Exception("Could not close own testcard");}
+ // Tauri's single-instance plugin keeps a tool window alive even after
+ // settings close. Process.MainWindowHandle can refer to that window.
+ public static IntPtr Settings(uint pid,string title){
+  var found=new List<IntPtr>();
+  EnumProc cb=(h,p)=>{uint actual;GetWindowThreadProcessId(h,out actual);
+   if(actual==pid&&IsWindowVisible(h)&&Text(h)==title)found.Add(h);return true;};
+  if(!EnumWindows(cb,IntPtr.Zero))throw new Exception("Could not enumerate settings windows");
+  GC.KeepAlive(cb);
+  if(found.Count>1)throw new Exception("Multiple settings windows in one instance");
+  return found.Count==1?found[0]:IntPtr.Zero;
+ }
+ public static void CloseSettings(IntPtr h,uint pid,string title){
+  uint actual;
+  if(h==IntPtr.Zero||!IsWindowVisible(h)||Text(h)!=title||GetWindowThreadProcessId(h,out actual)==0||actual!=pid)
+   throw new Exception("Own settings window identity changed");
+  if(!PostMessageW(h,0x10,UIntPtr.Zero,IntPtr.Zero))throw new Exception("Could not close own settings window");
+ }
 }
 '@
  }
@@ -168,6 +203,7 @@ public static class LumaLocaleCardProbe {
    $start=[Diagnostics.ProcessStartInfo]::new((Join-Path $bundlePath 'lumatape.exe'))
    $start.WorkingDirectory=$bundlePath;$start.UseShellExecute=$false;$start.CreateNoWindow=$true
    $start.EnvironmentVariables['APPDATA']=$appData;$start.EnvironmentVariables['LOCALAPPDATA']=$localData
+   $start.EnvironmentVariables['WEBVIEW2_USER_DATA_FOLDER']=Join-Path $localData 'WebView'
    $start.EnvironmentVariables['LUMATAPE_NATIVE_UI_TEST']='1';$start.EnvironmentVariables['LUMATAPE_TEST_LANGUAGE']=$language
    $process=[Diagnostics.Process]::Start($start)
    $null=$process.Handle
@@ -187,7 +223,17 @@ public static class LumaLocaleCardProbe {
    Bind-Children
    $menu=Native-Menu 'menu'
    $run.Menu=Join-Path $runDir 'menu.json'
-   $labels=if($language -eq 'ru'){@{Game='Игра';Effect='Эффект';Settings='Настройки';Tools='Сервис';Distortion='Искажения изображения';Exact='Точные клики';Arbitrary='Разрешить произвольные искажения';Devices='Клавиатура и мышь работают в обоих режимах';Clicks='При произвольных искажениях клики могут смещаться';Updates='Проверить обновления…';Scene='Тестовая сцена';Fullscreen='На весь экран · F11';UpdaterText='Подписанный канал обновлений ещё не настроен. Эта сборка не проверяет обновления в сети.'}}else{@{Game='Game';Effect='Effect';Settings='Settings';Tools='Tools';Distortion='Image distortion';Exact='Accurate clicks';Arbitrary='Allow arbitrary distortion';Devices='Keyboard and mouse work in both modes';Clicks='Arbitrary distortion may misalign clicks';Updates='Check for updates…';Scene='Test scene';Fullscreen='Fullscreen · F11';UpdaterText='The signed update channel is not configured yet. This build does not check for updates online.'}}
+   $labels=if($language -eq 'ru'){
+    @{Game='Игра';Effect='Эффект';Settings='Настройки…';Window='LumaTape — Настройки';Tools='Сервис'
+      Tabs=@('Игра','Экран','Производительность','Ещё');Power='Включить';Import='Добавить эффект из файла…'
+      Updates='Проверить обновления…';Scene='Тестовая сцена';Fullscreen='На весь экран · F11'
+      UpdaterText='Подписанный канал обновлений ещё не настроен. Эта сборка не проверяет обновления в сети.'}
+   }else{
+    @{Game='Game';Effect='Effect';Settings='Settings…';Window='LumaTape — Settings';Tools='Tools'
+      Tabs=@('Game','Screen','Performance','More');Power='Turn on';Import='Add effect from file…'
+      Updates='Check for updates…';Scene='Test scene';Fullscreen='Fullscreen · F11'
+      UpdaterText='The signed update channel is not configured yet. This build does not check for updates online.'}
+   }
    $quitLabel=if($language -eq 'ru'){'Выход'}else{'Quit'}
    $aboutLabel=if($language -eq 'ru'){'О LumaTape'}else{'About LumaTape'}
    $quitItem=Select-Item $menu.Menu $quitLabel
@@ -197,10 +243,9 @@ public static class LumaLocaleCardProbe {
    $effects=Select-Item $menu.Menu $labels.Effect
    foreach($name in @('Subtle CRT','CRT Classic','Soft TV','VHS Light','VHS Tape')){$null=Select-Item $effects.Children $name}
    $settings=Select-Item $menu.Menu $labels.Settings
-   $distortion=Select-Item $settings.Children $labels.Distortion
-   $exact=Select-Item $distortion.Children $labels.Exact;$arbitrary=Select-Item $distortion.Children $labels.Arbitrary
-   if(-not $exact.Checked -or $arbitrary.Checked){throw 'Input-mode checkmarks differ from the isolated profile'}
-   foreach($label in @($labels.Devices,$labels.Clicks)){$info=Select-Item $distortion.Children $label;if($info.Enabled -or $info.Checked){throw 'Informational row is actionable or checked'}}
+   if(-not $settings.Enabled -or $settings.Submenu -ne '0x0'){throw 'Settings must open its own window'}
+   $null=Select-Item $menu.Menu $labels.Power
+   $null=Select-Item $menu.Menu $labels.Import
    $tools=Select-Item $menu.Menu $labels.Tools;$null=Select-Item $tools.Children $labels.Updates;$null=Select-Item $tools.Children $aboutLabel
    # Native integer IDs are observed as-is. Dynamic foreign game titles and HWNDs
    # are excluded, since their lifecycle is unrelated to localization.
@@ -230,6 +275,23 @@ public static class LumaLocaleCardProbe {
     Start-Sleep -Milliseconds 150
    }
    if($null -eq $run.Testcard -or $run.Testcard.ButtonText -cne $labels.Fullscreen){throw 'Child testcard did not inherit the host language'}
+   # Inspect only the WebView launched by our bound host. Do not select
+   # games, toggle settings or send input to a foreign window.
+   $null=Native-Menu 'settings-command' @($labels.Settings)
+   Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+   $hwnd=Wait-Settings $labels 'Settings'
+   # Confirm destruction before simulating a tray callback. A still-open
+   # window would otherwise pass even if the left click did nothing.
+   Assert-Own $ownedHost
+   if([LumaLocaleCardProbe]::Settings($ownedHost.PID,$labels.Window) -ne $hwnd){throw 'The inspected settings window changed'}
+   [LumaLocaleCardProbe]::CloseSettings($hwnd,$ownedHost.PID,$labels.Window)
+   for($attempt=0;$attempt -lt 50 -and [LumaLocaleCardProbe]::IsWindow($hwnd);$attempt++){Start-Sleep -Milliseconds 100}
+   Assert-Own $ownedHost
+   if([LumaLocaleCardProbe]::IsWindow($hwnd) -or [LumaLocaleCardProbe]::Settings($ownedHost.PID,$labels.Window) -ne [IntPtr]::Zero){throw 'Settings did not close before tray left click'}
+   $tray=[LumaTrayMenuSmoke]::new($ownedHost.PID,$ownedHost.Path)
+   if($tray.CreatedFileTime.ToString() -ne $ownedHost.Created -or $tray.OwnerHWND -ne $menu.TrayHWND){throw 'Tray icon owner changed before left click'}
+   $tray.LeftButtonUp()
+   $null=Wait-Settings $labels 'LeftClickSettings'
    $run.ConfigAfterSHA256=(Get-FileHash -LiteralPath $cfg -Algorithm SHA256).Hash
    $run.ProfileUnchanged=$run.ConfigAfterSHA256 -ceq $run.ConfigBeforeSHA256
    if(-not $run.ProfileUnchanged){throw 'Read-only locale/menu checks changed the isolated profile'}

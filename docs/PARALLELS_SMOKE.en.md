@@ -102,13 +102,14 @@ window titles, local paths, profiles or desktop captures with the release.
 Classify the outcome separately for native menu/language, Full CPU rendering,
 input, source lifecycle, display recovery and updates. Note interrupted focus,
 VM stalls and untested items. Performance runs require warm-up and sustained
-capture without PNG readback. The CPU ceiling of 30 FPS is not a measurement.
-Record new-image rate separately from presentation rate, plus frame age,
-transfer time and stalls. No new frames from a static scene alone does not mean
-failure; an old frame may be reused only after source, device and geometry checks
-with no pending CPU copy. Separately test an actual delayed or lost capture:
-after a recurring failure, presentation should stay paused instead of flickering
-between the effect and the original image.
+capture without PNG readback. Record the virtual display refresh rate,
+new-image rate and total presentations including repeats, plus frame age,
+transfer time and stalls. A static scene may stop producing new frames. After
+one idle second, trigger a single repaint. The effect should stay visible
+through a short CPU readback of a newer WGC frame with the same crop and age
+below 100 ms. Verify that the new serial appears without a `paused-stale`
+transition. A genuinely stalled or lost capture must still pause presentation
+on repeated failure to prevent flicker.
 
 A successful Parallels run remains **Windows CPU compatibility evidence**.
 Hardware GPU interop, physical display/DPI transitions, host input and real-game

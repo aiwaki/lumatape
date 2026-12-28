@@ -3,11 +3,25 @@ package app
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/aiwaki/lumatape/internal/config"
 	"github.com/aiwaki/lumatape/internal/control"
 	"github.com/aiwaki/lumatape/internal/locale"
 )
+
+// Bind Keep to the display change the user saw. The display session stays
+// open after Keep for restoration on exit, but its pending deadline is cleared.
+type displayConfirmation struct {
+	Deadline time.Time `json:"confirmation_deadline"`
+}
+
+func (c displayConfirmation) check(pending time.Time) error {
+	if pending.IsZero() || !c.Deadline.Equal(pending) {
+		return errors.New(locale.Text("Видеорежим уже изменился. Обновите состояние.", "The display mode changed. Refresh the state."))
+	}
+	return nil
+}
 
 // emergencyBarrier belongs to the main thread. Requests prepared before a
 // stop cannot restore their old preferences, even if read after queue draining.

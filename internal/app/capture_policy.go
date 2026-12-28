@@ -33,12 +33,16 @@ func captureTransfer(c config.Config) capture.Transfer {
 	return capture.TransferGPU
 }
 
-func presentationInterval(c config.Config, refreshHz uint32) time.Duration {
+// Diagnostic A/B only. Swap control changes independently of the refresh budget.
+func forceGPUTimer(resolved config.Config, preference string) bool {
+	return preference == "timer" && resolved.Mode == "full" && resolved.Capture.Transfer == config.TransferGPU
+}
+
+// Both transfers share the monitor budget. A slower CPU readback reuses
+// the previous texture while one copy is pending, without queuing more work.
+func presentationInterval(refreshHz uint32) time.Duration {
 	if refreshHz < 2 || refreshHz > 1000 {
 		refreshHz = 60
-	}
-	if compatibilityCapture(c) && refreshHz > 30 {
-		refreshHz = 30
 	}
 	return time.Second / time.Duration(refreshHz)
 }

@@ -43,6 +43,7 @@ pub async fn settings_action(
     sequence: u64,
     intent_epoch: u64,
     confirmation_token: Option<String>,
+    expected_source: String,
 ) -> Result<(), String> {
     local_window(&window)?;
     if !allowed_action(&id) {
@@ -61,6 +62,7 @@ pub async fn settings_action(
         Some(sequence),
         confirmation_token.as_deref(),
         Some(intent_epoch),
+        &expected_source,
     )
     .await
 }
@@ -90,7 +92,7 @@ fn open_on_main(app: &AppHandle) -> Result<(), String> {
     }
     let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title(text("LumaTape — Настройки", "LumaTape — Settings"))
-        .inner_size(620.0, 740.0)
+        .inner_size(580.0, 620.0)
         .min_inner_size(400.0, 480.0)
         .center()
         .on_navigation(|url| url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost"))
@@ -114,7 +116,7 @@ fn open_on_main(app: &AppHandle) -> Result<(), String> {
                 let ticket = state.tray.display_change.ticket();
                 let pending = state.tray.display_change.pending();
                 let result = if pending {
-                    tray::execute(&app, "model:off", None, None, None).await
+                    tray::execute(&app, "model:off", None, None, None, "").await
                 } else {
                     Ok(())
                 };

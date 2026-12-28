@@ -85,6 +85,10 @@ func (g *guard) observe() error {
 }
 
 func (g *guard) confirm(now time.Time) error {
+	// A duplicate Keep cannot turn a confirmed session back into a timeout.
+	if g.confirmed && g.active {
+		return nil
+	}
 	if !now.Before(g.deadline) {
 		return errors.Join(errors.New("display confirmation timed out"), g.restore())
 	}

@@ -22,7 +22,7 @@ prove that an unexpired worker lease cannot reactivate.
 
 The companion `lumatape-watchdog.exe --pointer-stdio` owns a dedicated native
 window and the Magnification runtime. It reads the real cursor independently
-of the 30-FPS capture path, with an 8-ms timer. A 500-ms frame lease, pipe EOF or
+of the capture rate, using an 8-ms timer. A 500-ms frame lease, pipe EOF or
 parent exit restores the system cursor. Source/parent process creation identity,
 foreground ownership, physical client bounds and overlay identity/visibility are
 checked on each update. Expiry/failure requests hiding only the exact engine

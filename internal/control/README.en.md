@@ -27,7 +27,8 @@ the engine stops and requests cleanup.
 | `snapshot` | `{}` | config, snake_case runtime, five built-in presets plus `Custom` with the current effects, each as `{name,effects}`, screen_shapes, hotkeys, exact source or null, confirmation_deadline RFC3339 or null |
 | `sources` | `{}` | windows `{id,hwnd,pid,process_created,title}` and monitors `{id,index,device,bounds,work_area,primary}`, `suggested` (suggested window or null) |
 | `apply` | `{config,source?,expected_emergency_sequence,expected_config?,reapply_window_format?}` | Authoritative snapshot, also on failure |
-| `toggle`, `emergency`, `restore`, `confirm`, `reload` | `{}` | Authoritative snapshot |
+| `toggle`, `emergency`, `restore`, `reload` | `{}` | Authoritative snapshot |
+| `confirm` | `{"confirmation_deadline":"…"}` | Echo the deadline from the displayed snapshot, preserving fractional seconds. The engine rejects duplicate and stale confirmations. |
 | `preview` | `{config,width,height,time,before}` | `{mime:"image/png",width,height,png_base64}` |
 | `ui_state` | `{hwnd,visible}` | `{accepted:true}` after verifying host PID |
 | `diagnostics` | `{}` | Sanitized diagnostic object |

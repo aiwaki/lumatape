@@ -17,8 +17,11 @@ const (
 // a last-known value. Presented controls interval sampling, so explicit PNG
 // readbacks and the first frame after a pause can be excluded from pacing data.
 type FrameMetricSample struct {
+	DrainDrops uint32
+	FrameRateContext
 	CPUSubmitMS, CPUWorkMS, GPUShaderMS float64
 	TransferMS, FrameAgeMS              float64
+	AcquireMS, ReleaseMS, SwapMS        float64
 	PresentIntervalMS                   float64
 	GPUFresh, CaptureFresh, Presented   bool
 	CaptureAvailable                    bool // Full capture; false for Lightweight
@@ -37,6 +40,7 @@ type MetricPercentiles struct {
 // FrameMetricSummary is a bounded recent-window summary, not lifetime totals or
 // input-to-photon latency. GPU results can arrive several frames after submission.
 type FrameMetricSummary struct {
+	FrameRateContext
 	Capacity               int               `json:"capacity"`
 	WarmupSeconds          int               `json:"warmup_seconds"`
 	Frames                 int               `json:"frames"`
@@ -46,6 +50,9 @@ type FrameMetricSummary struct {
 	GPUShader              MetricPercentiles `json:"gpu_shader_ms"`
 	Transfer               MetricPercentiles `json:"transfer_ms"`
 	FrameAge               MetricPercentiles `json:"frame_age_ms"`
+	Acquire                MetricPercentiles `json:"acquire_ms"`
+	Release                MetricPercentiles `json:"release_ms"`
+	Swap                   MetricPercentiles `json:"swap_ms"`
 	PresentInterval        MetricPercentiles `json:"present_interval_ms"`
 	PresentStallsOver250MS int               `json:"present_stalls_over_250ms"`
 }
@@ -55,9 +62,9 @@ type metricFrame struct {
 	sample FrameMetricSample
 }
 
-// FrameMetrics belongs to the rendering thread. Observe never allocates, sorts,
-// or waits. Recreate it when changing the measured backend/configuration; mixed
-// configurations otherwise remain explicitly part of the same recent window.
+// FrameMetrics belongs to the rendering thread. Observe never allocates or waits.
+// Continuous presentation only appends samples. Source, size and effect edits
+// recreate the collector. Pacing or backend changes can also happen automatically.
 type FrameMetrics struct {
 	warmupUntil time.Time
 	rates       frameRates
@@ -73,7 +80,11 @@ func (m *FrameMetrics) Observe(now time.Time, sample FrameMetricSample) {
 	if m == nil {
 		return
 	}
-	m.rates.observe(now, sample)
+	if m.rates.observe(now, sample) {
+		// The interval before this frame straddles two different modes.
+		m.next, m.count = 0, 0
+		m.warmupUntil = now.Add(FrameMetricWarmup)
+	}
 	if now.Before(m.warmupUntil) {
 		return
 	}
@@ -100,18 +111,22 @@ func metricPercentiles(values []float64) MetricPercentiles {
 	return MetricPercentiles{Count: len(values), P50: rank(50), P95: rank(95), P99: rank(99), Max: rank(100)}
 }
 
-// Snapshot performs all allocation and sorting. Call at a slow diagnostic/log
+// Snapshot sorts the long window. Call at a slow diagnostic/log
 // interval (for example every ten seconds), never from the per-frame hot path.
 func (m *FrameMetrics) Snapshot() FrameMetricSummary {
 	summary := FrameMetricSummary{Capacity: FrameMetricCapacity, WarmupSeconds: int(FrameMetricWarmup / time.Second)}
-	if m == nil || m.count == 0 {
+	if m == nil {
+		return summary
+	}
+	summary.FrameRateContext = m.rates.context
+	if m.count == 0 {
 		return summary
 	}
 	summary.Frames = m.count
 	first := (m.next - m.count + FrameMetricCapacity) % FrameMetricCapacity
 	last := (m.next + FrameMetricCapacity - 1) % FrameMetricCapacity
 	summary.WindowSeconds = max(0, m.frames[last].at.Sub(m.frames[first].at).Seconds())
-	var samples [6][]float64
+	var samples [9][]float64
 	for i := range samples {
 		samples[i] = make([]float64, 0, m.count)
 	}
@@ -137,6 +152,12 @@ func (m *FrameMetrics) Snapshot() FrameMetricSummary {
 				summary.PresentStallsOver250MS++
 			}
 		}
+		// Repeat frames also acquire and release a texture in Full mode.
+		if sample.CaptureAvailable {
+			appendValid(6, sample.AcquireMS)
+			appendValid(7, sample.ReleaseMS)
+		}
+		appendValid(8, sample.SwapMS)
 	}
 	summary.CPUSubmit = metricPercentiles(samples[0])
 	summary.CPUWork = metricPercentiles(samples[1])
@@ -144,5 +165,8 @@ func (m *FrameMetrics) Snapshot() FrameMetricSummary {
 	summary.Transfer = metricPercentiles(samples[3])
 	summary.FrameAge = metricPercentiles(samples[4])
 	summary.PresentInterval = metricPercentiles(samples[5])
+	summary.Acquire = metricPercentiles(samples[6])
+	summary.Release = metricPercentiles(samples[7])
+	summary.Swap = metricPercentiles(samples[8])
 	return summary
 }

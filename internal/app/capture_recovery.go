@@ -98,7 +98,8 @@ func (g *captureRecoveryGate) ObserveFrame(now time.Time, serial uint64, updated
 		return false
 	}
 	// WGC may skip static frames. Reuse only a generation accepted fresh in
-	// this session, with a successful native health check and no pending copy.
+	// this session, with a successful native health check. A short CPU copy
+	// of a newer frame can keep the previously accepted generation visible.
 	// A newly acquired stale generation never becomes safe simply by repeating.
 	if !g.recovering && !updated && idleValidated && serial != 0 && serial == g.acceptedSerial && age >= 0 {
 		return true

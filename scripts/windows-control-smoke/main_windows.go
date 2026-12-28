@@ -64,6 +64,7 @@ type snapshot struct {
 		SurfaceVisible     bool             `json:"surface_visible"`
 		EffectActive       bool             `json:"effect_active"`
 		FrameRates         captureRates     `json:"frame_rates"`
+		Metrics            captureContext   `json:"metrics"`
 		CaptureRecovery    struct {
 			State    string `json:"state"`
 			Failures uint64 `json:"failures"`
@@ -126,6 +127,9 @@ func cloneMap(m map[string]any) map[string]any {
 
 func main() {
 	runtime.LockOSThread()
+	if mode := comparisonMode(); mode != "" {
+		os.Exit(compareMain(mode))
+	}
 	if err := run(); err != nil {
 		emit("failed", err.Error())
 		os.Exit(1)
@@ -136,6 +140,8 @@ func run() (result error) {
 	targetPID := flag.Uint("target-pid", 0, "already-running test card process PID")
 	targetTitle := flag.String("target-title", "", "optional exact title within target PID")
 	testCase := flag.String("case", "lifecycle", "lifecycle, eof, capabilities (Parallels), shaders, presets (Parallels), capture-health, or explicit input")
+	transfer := flag.String("transfer", "", "capture-health: compatibility (default) or gpu, without fallback")
+	gpuPacing := flag.String("gpu-pacing", "", "capture-health with gpu only: timer to compare against default pacing")
 	inputHelper := flag.String("input-helper", "", "input case: exact absolute path to separately built source-input executable")
 	targetExe := flag.String("target-exe", "", "input/capture-health case: exact absolute executable path of the owned test card")
 	output := flag.String("output", "", "artifact directory (default private temp directory)")
@@ -144,6 +150,13 @@ func run() (result error) {
 	secondShaderFile := flag.String("secondary-shader-file", "", "shaders case: exact Cold Bleed .lumatape.glsl example path")
 	startupTimeout := flag.Duration("startup-timeout", 15*time.Second, "bound process creation independently of protocol readiness (1s..60s)")
 	flag.Parse()
+	options, err := captureHealthOptions(*testCase, *transfer, *gpuPacing)
+	if err != nil {
+		return err
+	}
+	if options.Transfer == "gpu" && *gpuUnavailable {
+		return errors.New("GPU capture-health requires a working GPU backend")
+	}
 	if *engine == "" || *targetPID == 0 || uint64(*targetPID) > uint64(^uint32(0)) {
 		return errors.New("--engine and --target-pid are required")
 	}
@@ -220,7 +233,7 @@ func run() (result error) {
 			return err
 		}
 	}
-	p, err := startPeer(enginePath, profile, dir, assetRoot, *startupTimeout)
+	p, err := startPeer(enginePath, profile, dir, assetRoot, *startupTimeout, options.engineArgs()...)
 	if err != nil {
 		return err
 	}
@@ -279,7 +292,7 @@ func run() (result error) {
 		return runPresetsCase(p, *chosen, hwnd, original, initial, *inputHelper, *targetExe, dir)
 	}
 	if *testCase == "capture-health" {
-		return runCaptureHealthCase(p, *chosen, hwnd, original, initial, *targetExe, dir)
+		return runCaptureHealthCase(p, *chosen, hwnd, original, initial, *targetExe, dir, options)
 	}
 	cfg := cloneMap(initial.Config)
 	cfg["enabled"], cfg["mode"], cfg["input_mode"] = true, "full", "mouse-exact"
@@ -494,8 +507,9 @@ func stopAndQuit(p *peer, target source, hwnd uintptr, original rect, applied sn
 	return nil
 }
 
-func startPeer(engine, profile, dir, assetRoot string, startupTimeout time.Duration) (*peer, error) {
+func startPeer(engine, profile, dir, assetRoot string, startupTimeout time.Duration, extra ...string) (*peer, error) {
 	cmd := exec.Command(engine, "--control-stdio", "--headless-settings", "--controller-pid", strconv.Itoa(os.Getpid()), "--config", profile)
+	cmd.Args = append(cmd.Args, extra...)
 	cmd.Dir = filepath.Dir(engine)
 	if assetRoot != "" {
 		// --config does not control the shader library. Isolate only this child

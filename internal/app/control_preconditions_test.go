@@ -3,10 +3,32 @@ package app
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/aiwaki/lumatape/internal/config"
 	"github.com/aiwaki/lumatape/internal/control"
 )
+
+func TestDisplayConfirmationRequiresTheExactPendingDeadline(t *testing.T) {
+	pending := time.Now().Add(15 * time.Second)
+	wire, err := json.Marshal(map[string]time.Time{"confirmation_deadline": pending})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var confirmation displayConfirmation
+	if err := control.DecodePayload(wire, &confirmation); err != nil {
+		t.Fatal(err)
+	}
+	if err := confirmation.check(pending); err != nil {
+		t.Fatalf("wire deadline must match despite dropping the monotonic clock: %v", err)
+	}
+	if confirmation.check(time.Time{}) == nil || confirmation.check(pending.Add(time.Nanosecond)) == nil {
+		t.Fatal("late Keep accepted after confirmation, timeout or a new display change")
+	}
+	if (displayConfirmation{}).check(pending) == nil || (displayConfirmation{}).check(time.Time{}) == nil {
+		t.Fatal("confirmation without a deadline was accepted")
+	}
+}
 
 func TestDelayedApplyCannotUndoEmergency(t *testing.T) {
 	var barrier emergencyBarrier

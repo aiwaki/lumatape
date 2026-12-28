@@ -3,9 +3,10 @@
 package app
 
 import (
+	"time"
+
 	"github.com/aiwaki/lumatape/internal/geometry"
 	"github.com/aiwaki/lumatape/internal/platform/capture"
-	"time"
 )
 
 func (a *application) resetFrameMetrics() {
@@ -23,10 +24,21 @@ func (a *application) observeFrameMetrics(now time.Time, frame capture.Frame, fu
 		a.gpuObservedAt = now
 		a.lastGPUSequence = a.renderer.GPUTimeSequence
 	}
-	sample := FrameMetricSample{CPUSubmitMS: a.cpuMS, CPUWorkMS: a.cpuWorkMS, GPUShaderMS: a.renderer.GPUTimeMS, GPUFresh: freshGPU, TransferMS: -1, FrameAgeMS: -1, PresentIntervalMS: -1, CaptureAvailable: full}
+	compatibility := full && a.capture != nil && a.capture.Transfer() == capture.TransferCompatibility
+	sample := FrameMetricSample{
+		FrameRateContext: frameRateContext(full, compatibility, a.pacer != nil && a.pacer.UsingTimer(), a.refreshHz),
+		CPUSubmitMS:      a.cpuMS, CPUWorkMS: a.cpuWorkMS, GPUShaderMS: a.renderer.GPUTimeMS, GPUFresh: freshGPU,
+		AcquireMS: a.captureAcquireMS, ReleaseMS: a.captureReleaseMS, SwapMS: a.swapMS,
+		TransferMS: -1, FrameAgeMS: -1, PresentIntervalMS: -1, CaptureAvailable: full,
+	}
+	if full && a.capture != nil {
+		sample.WGCIntervalUS = a.capture.CaptureIntervalUS()
+		sample.WGCSystemDefault = a.wgcSystemDefault
+		sample.DrainDrops = frame.Dropped
+	}
 	if full && frame.Updated != 0 {
 		sample.CaptureFresh, sample.FrameAgeMS = true, a.ageMS
-		if compatibilityCapture(a.resolvedConfig()) && a.transferMetricsValid {
+		if compatibility && a.transferMetricsValid {
 			sample.TransferMS = float64(a.transferStats.CPUTransfer100ns) / 1e4
 		}
 	}
@@ -36,6 +48,11 @@ func (a *application) observeFrameMetrics(now time.Time, frame capture.Frame, fu
 			sample.PresentIntervalMS = float64(now.Sub(a.lastPresented).Nanoseconds()) / 1e6
 		}
 		a.metrics.Observe(now, sample)
+		if sample.FrameRateContext != a.metricSummary.FrameRateContext {
+			// Publish a clean summary immediately when the capture path or
+			// pacing changes, even before the next ten-second log interval.
+			a.metricSummaryAt = time.Time{}
+		}
 		a.lastPresented = now
 	} else {
 		a.lastPresented = time.Time{}

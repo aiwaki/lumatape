@@ -46,9 +46,13 @@ func (p *Pacer) Delay(now time.Time) time.Duration {
 	if remaining := p.next.Sub(now); remaining > 0 {
 		return remaining
 	}
-	// Start the next budget at the actual wake-up time. A late event-loop wake
-	// must not leave deadlines in the past that allow a burst of catch-up frames.
-	p.next = now
+	// Keep the scheduled start across small timer overshoots. Otherwise a
+	// 0.7 ms oversleep on every frame turns a 60 Hz target into ~57.6 Hz.
+	// Rebase after a stall so the next start is always at least 3/4 of
+	// a period away. Never accumulate missed frames.
+	if now.Sub(p.next) > min(p.interval/4, 2*time.Millisecond) {
+		p.next = now
+	}
 	return 0
 }
 
@@ -59,9 +63,8 @@ func (p *Pacer) Delay(now time.Time) time.Duration {
 //
 // Timer deadlines include rendering work in the frame budget. When the work
 // consumes the entire budget, the next frame is eligible immediately: waiting
-// another interval would charge the rendering cost twice. Delay anchors the
-// next budget to its actual start, so a late frame never creates a catch-up
-// burst. Reset after hiding/resizing before resuming.
+// another interval would charge the rendering cost twice. Delay bounds jitter
+// compensation. Reset after hiding/resizing before resuming.
 func (p *Pacer) Presented(now time.Time) (switched bool) {
 	if p.timer {
 		if p.next.IsZero() || (!p.lastPresented.IsZero() && now.Before(p.lastPresented)) {
