@@ -3,10 +3,12 @@
 package win32
 
 import (
+	"errors"
 	"fmt"
 	"unsafe"
 
 	"github.com/aiwaki/lumatape/internal/geometry"
+	"github.com/aiwaki/lumatape/internal/locale"
 )
 
 type WindowPlacement struct {
@@ -30,8 +32,12 @@ func SaveWindowState(hwnd uintptr) (WindowState, error) {
 	return s, err
 }
 
+func setPlacement(hwnd uintptr, p WindowPlacement) error {
+	return BoolCall("SetWindowPlacement", hwnd, uintptr(unsafe.Pointer(&p)))
+}
+
 func RestoreWindowState(hwnd uintptr, s WindowState) error {
-	if err := BoolCall("SetWindowPlacement", hwnd, uintptr(unsafe.Pointer(&s.Placement))); err != nil {
+	if err := setPlacement(hwnd, s.Placement); err != nil {
 		return err
 	}
 	actual, err := WindowBounds(hwnd)
@@ -62,9 +68,62 @@ func ClientInsets(hwnd uintptr) (left, top, right, bottom int, err error) {
 	return -int(r.Left), -int(r.Top), int(r.Right), int(r.Bottom), nil
 }
 
-func ResizeNormalClient(hwnd uintptr, client geometry.Rect) error {
-	if call("IsZoomed", hwnd) != 0 || Minimized(hwnd) {
-		call("ShowWindow", hwnd, 9) // SW_RESTORE; original placement was saved first
+func checkPlacement(hwnd uintptr, expected WindowState, owned func() bool) error {
+	if err := CheckWindowReady(hwnd); err != nil {
+		return err
 	}
-	return ResizeClient(hwnd, client)
+	now, err := SaveWindowState(hwnd)
+	if err != nil {
+		return err
+	}
+	if now != expected || !owned() {
+		return errors.New(locale.Text("Окно изменилось. Повторите, когда оно перестанет двигаться.", "The window changed. Try again when it stops moving."))
+	}
+	return nil
+}
+
+func ResizeNormalClient(hwnd uintptr, client geometry.Rect, before WindowState, owned func() bool) (started bool, err error) {
+	// A move or minimize during the durable journal write must not trigger
+	// either a resize or the compensating rollback.
+	if err := checkPlacement(hwnd, before, owned); err != nil {
+		return false, err
+	}
+	if before.Placement.ShowCommand == 3 {
+		call("ShowWindow", hwnd, 4) // SW_SHOWNOACTIVATE
+		if !owned() || call("IsZoomed", hwnd) != 0 || Minimized(hwnd) {
+			return true, errors.New(locale.Text("Сначала верните обычный размер окна.", "Restore the maximized window first."))
+		}
+	}
+	return true, ResizeClient(hwnd, client)
+}
+
+func RestoreOwnedWindowState(hwnd uintptr, expected WindowState, client geometry.Rect, original WindowState, owned func() bool) error {
+	minimized := expected.Placement.ShowCommand == 2
+	if !minimized {
+		current, err := ClientBounds(hwnd)
+		if err != nil {
+			return err
+		}
+		if current != client {
+			return errors.New(locale.Text("Окно изменилось. Повторите восстановление.", "The window changed. Retry restoration."))
+		}
+	}
+	if err := checkPlacement(hwnd, expected, owned); err != nil {
+		return err
+	}
+	p := original.Placement
+	if p.ShowCommand == 1 {
+		p.ShowCommand = 4 // SW_SHOWNOACTIVATE
+	}
+	if err := setPlacement(hwnd, p); err != nil {
+		return err
+	}
+	after, err := SaveWindowState(hwnd)
+	if err != nil {
+		return err
+	}
+	if !owned() || after.Placement.Normal != original.Placement.Normal || after.Placement.ShowCommand != original.Placement.ShowCommand || (!minimized && after.Bounds != original.Bounds) {
+		return errors.New(locale.Text("Не удалось подтвердить восстановление окна. Повторите восстановление.", "Could not verify window placement. Retry restoration."))
+	}
+	return nil
 }

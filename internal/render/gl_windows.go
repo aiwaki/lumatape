@@ -29,14 +29,12 @@ type Program struct {
 	uniforms map[string]int32
 }
 type Renderer struct {
+	gpuTimings
 	gl                      *API
 	overlay, full           Program
 	vao                     uint32
-	queries                 [4]uint32
-	pending                 [4]bool
+	queries                 [querySlots]uint32
 	queryIndex              int
-	GPUTimeMS               float64
-	GPUTimeSequence         uint64 // increments only when a new asynchronous query result arrives
 	frameWidth, frameHeight int
 }
 type Frame struct {
@@ -44,6 +42,7 @@ type Frame struct {
 	Area          geometry.Rect
 	SourceUV      geometry.UVRect
 	Texture       uint32
+	HDRWhite      float32 // 0 = encoded SDR, positive = linear scRGB reference white
 	SourceSize    geometry.Size
 	Time          float64
 	Effects       config.Effects
@@ -65,7 +64,8 @@ func New(resolve func(string) uintptr) (*Renderer, error) {
 	if p := g.functions["glGetString"]; p <= 3 || p == ^uintptr(0) {
 		return nil, fmt.Errorf("OpenGL glGetString unavailable")
 	}
-	r := &Renderer{gl: g, GPUTimeMS: -1}
+	r := &Renderer{gl: g}
+	r.ResetTiming()
 	var err error
 	if r.overlay, err = g.program(Vertex, Overlay); err != nil {
 		r.Close()
@@ -77,7 +77,7 @@ func New(resolve func(string) uintptr) (*Renderer, error) {
 	}
 	g.call("glGenVertexArrays", 1, uintptr(unsafe.Pointer(&r.vao)))
 	g.call("glBindVertexArray", uintptr(r.vao))
-	g.call("glGenQueries", 4, uintptr(unsafe.Pointer(&r.queries[0])))
+	g.call("glGenQueries", querySlots, uintptr(unsafe.Pointer(&r.queries[0])))
 	g.call("glDisable", 0x0be2) // no blend: final fragment owns RGBA, premultiplied for overlay
 	g.call("glDisable", 0x0b71)
 	g.call("glDisable", 0x8db9) // explicit SDR encoding, no second sRGB transfer
@@ -140,7 +140,7 @@ func (g *API) program(vs, fs string) (Program, error) {
 		return Program{}, fmt.Errorf("shader link: %s", cstring(log[:]))
 	}
 	result := Program{id: p, uniforms: map[string]int32{}}
-	for _, n := range []string{"uOutput", "uArea", "uSourceUV", "uSource", "uSourceSize", "uCRT", "uVHS", "uVignette", "uCurvature", "uScreen", "uIntensity", "uTime", "uSeed", "uFreeze", "ltResolution", "ltTime", "ltParams[0]"} {
+	for _, n := range []string{"uOutput", "uArea", "uSourceUV", "uSource", "uSourceSize", "uCRT", "uVHS", "uVignette", "uCurvature", "uScreen", "uIntensity", "uTime", "uSeed", "uFreeze", "uSourceWhite", "ltResolution", "ltTime", "ltParams[0]"} {
 		b := append([]byte(n), 0)
 		result.uniforms[n] = int32(g.call("glGetUniformLocation", uintptr(p), uintptr(unsafe.Pointer(&b[0]))))
 	}
@@ -175,17 +175,15 @@ func (r *Renderer) draw(f Frame, full, measure bool) {
 	// Never block waiting for a GPU query from a prior frame.
 	i := r.queryIndex
 	var available int32
-	if measure && r.pending[i] {
+	if measure && r.pending[i] != timingFree {
 		g.call("glGetQueryObjectiv", uintptr(r.queries[i]), 0x8867, uintptr(unsafe.Pointer(&available)))
 		if available != 0 {
 			var ns uint64
 			g.call("glGetQueryObjectui64v", uintptr(r.queries[i]), 0x8866, uintptr(unsafe.Pointer(&ns)))
-			r.GPUTimeMS = float64(ns) / 1e6
-			r.GPUTimeSequence++
-			r.pending[i] = false
+			r.completeTiming(i, ns)
 		}
 	}
-	query := measure && !r.pending[i]
+	query := measure && r.pending[i] == timingFree
 	if query {
 		g.call("glBeginQuery", 0x88bf, uintptr(r.queries[i]))
 	}
@@ -222,6 +220,7 @@ func (r *Renderer) draw(f Frame, full, measure bool) {
 	}
 	g.call("glUniform1i", uintptr(p.uniforms["uFreeze"]), freeze)
 	if full {
+		g.uniform(p, "uSourceWhite", f.HDRWhite)
 		g.call("glActiveTexture", 0x84c0)
 		g.call("glBindTexture", 0x0de1, uintptr(f.Texture))
 		g.call("glUniform1i", uintptr(p.uniforms["uSource"]), 0)
@@ -237,7 +236,7 @@ func (r *Renderer) draw(f Frame, full, measure bool) {
 	}
 	if query {
 		g.call("glEndQuery", 0x88bf)
-		r.pending[i] = true
+		r.pending[i] = timingPending
 	}
 	if measure {
 		r.queryIndex = (i + 1) % len(r.queries)
@@ -286,7 +285,7 @@ func (r *Renderer) Close() {
 		g.call("glDeleteVertexArrays", 1, uintptr(unsafe.Pointer(&r.vao)))
 	}
 	if r.queries[0] != 0 {
-		g.call("glDeleteQueries", 4, uintptr(unsafe.Pointer(&r.queries[0])))
+		g.call("glDeleteQueries", querySlots, uintptr(unsafe.Pointer(&r.queries[0])))
 	}
 	r.gl = nil
 }

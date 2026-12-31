@@ -135,8 +135,7 @@ type Window struct {
 	PID    uint32
 }
 
-var windowResults []Window
-var windowCallback = syscall.NewCallback(func(h, data uintptr) uintptr {
+func sourceInfo(h uintptr) sourceWindowInfo {
 	w := captureWindowInfo(h)
 	w.visible = call("IsWindowVisible", h) != 0
 	w.owned = call("GetWindow", h, 4) != 0 // GW_OWNER
@@ -146,7 +145,7 @@ var windowCallback = syscall.NewCallback(func(h, data uintptr) uintptr {
 	// GetWindowTextW sends WM_GETTEXT for same-process windows. Preserve the
 	// early rejection so listing sources never calls back into our own UI.
 	if !w.visible || w.owned || w.processID == w.currentProcessID {
-		return 1
+		return w
 	}
 	var cloaked uint32
 	dwmapi.NewProc("DwmGetWindowAttribute").Call(h, 14, uintptr(unsafe.Pointer(&cloaked)), 4)
@@ -154,6 +153,12 @@ var windowCallback = syscall.NewCallback(func(h, data uintptr) uintptr {
 	var title [512]uint16
 	call("GetWindowTextW", h, uintptr(unsafe.Pointer(&title[0])), uintptr(len(title)))
 	w.title = syscall.UTF16ToString(title[:])
+	return w
+}
+
+var windowResults []Window
+var windowCallback = syscall.NewCallback(func(h, data uintptr) uintptr {
+	w := sourceInfo(h)
 	if w.listed() {
 		windowResults = append(windowResults, Window{h, w.title, w.processID})
 	}
@@ -231,6 +236,36 @@ func OverlayStyles(h uintptr) error {
 		return fmt.Errorf("no-activate/click-through styles could not be set")
 	}
 	return BoolCall("SetWindowPos", h, ^uintptr(0), 0, 0, 0, 0, 0x1|0x2|0x10|0x20) // TOPMOST, no move/size/activate, frame changed
+}
+
+// IsWindowVisible only checks visibility flags. A fullscreen game can move
+// above our topmost surface without changing those flags. Inspect only the
+// relative order of this pair. A changing list must never trigger a raise
+// unless the source was positively observed above the overlay.
+func OverlayOrder(overlay, source uintptr) (above, known bool) {
+	if overlay == 0 || source == 0 || overlay == source {
+		return false, false
+	}
+	for _, start := range [2]uintptr{source, overlay} {
+		h := start
+		for i := 0; i < 512; i++ {
+			prev := call("GetWindow", h, 3) // GW_HWNDPREV
+			if prev == 0 || prev == h || prev == start {
+				break
+			}
+			if prev == overlay || prev == source {
+				return prev == overlay, true
+			}
+			h = prev
+		}
+	}
+	return false, false
+}
+
+// Only the renderer's own surface moves. In particular never change the
+// game's topmost flag, location, activation or input destination.
+func RaiseOverlay(overlay uintptr) error {
+	return BoolCall("SetWindowPos", overlay, ^uintptr(0), 0, 0, 0, 0, 0x1|0x2|0x10|0x200) // NOSIZE | NOMOVE | NOACTIVATE | NOOWNERZORDER
 }
 func ExcludeCapture(h uintptr) error {
 	if e := BoolCall("SetWindowDisplayAffinity", h, 0x11); e != nil {

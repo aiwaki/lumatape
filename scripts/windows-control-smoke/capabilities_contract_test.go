@@ -8,7 +8,7 @@ import (
 func fixtureEvidence(t *testing.T) mutationEvidence {
 	t.Helper()
 	var cfg map[string]any
-	if err := json.Unmarshal([]byte(`{"enabled":true,"mode":"full","capture":{"transfer":"compatibility"},"screen":{"shape":"rounded","glass":0.15},"effects":{"intensity":1},"aspect":{"enabled":true,"method":"window","scale":"fit"}}`), &cfg); err != nil {
+	if err := json.Unmarshal([]byte(`{"enabled":true,"mode":"full","capture":{"transfer":"compatibility","allow_window_capture":true},"screen":{"shape":"rounded","glass":0.15},"effects":{"intensity":1},"aspect":{"enabled":true,"method":"window","scale":"fit"}}`), &cfg); err != nil {
 		t.Fatal(err)
 	}
 	return mutationEvidence{Config: cfg, Sequence: 3, RuntimeEnabled: true, FormatRequested: true, FormatActive: true,

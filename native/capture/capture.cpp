@@ -24,6 +24,12 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <utility>
+
+#include "display_color.h"
+#include "capture_lifecycle.h"
+#include "capture_stop.h"
+#include "hdr_swapchain.h"
 
 using winrt::com_ptr;
 using namespace winrt::Windows::Graphics;
@@ -35,6 +41,7 @@ using winrt::Windows::Foundation::Metadata::ApiInformation;
 namespace {
 constexpr GLenum kReadOnly = 0x0000; // WGL_ACCESS_READ_ONLY_NV
 constexpr GLenum kClampToEdge = 0x812F;
+constexpr GLenum kRGBA16F = 0x881A, kHalfFloat = 0x140B;
 constexpr GLenum kRGBA8 = 0x8058, kBGRA = 0x80E1;
 constexpr GLenum kPixelUnpackBuffer = 0x88EC, kPixelUnpackBufferBinding = 0x88EF;
 constexpr int kBuffers = 2;
@@ -162,7 +169,7 @@ struct Interop {
 struct UploadState {
     using BindBuffer = void (APIENTRY*)(GLenum, GLuint);
     BindBuffer bind_buffer = gl_proc<BindBuffer>("glBindBuffer");
-    GLint texture = 0, buffer = 0, alignment = 0, row_length = 0, skip_rows = 0, skip_pixels = 0;
+    GLint texture = 0, buffer = 0, alignment = 0, row_length = 0, skip_rows = 0, skip_pixels = 0, swap_bytes = 0;
     UploadState(GLuint target, GLint row_pixels) {
         require(bind_buffer != nullptr, "OpenGL buffer entry point is unavailable");
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
@@ -171,18 +178,21 @@ struct UploadState {
         glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
         glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skip_rows);
         glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skip_pixels);
+        glGetIntegerv(GL_UNPACK_SWAP_BYTES, &swap_bytes);
         bind_buffer(kPixelUnpackBuffer, 0);
         glBindTexture(GL_TEXTURE_2D, target);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, row_pixels);
         glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
         glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+        glPixelStorei(GL_UNPACK_SWAP_BYTES, GL_FALSE);
     }
     ~UploadState() {
         glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, row_length);
         glPixelStorei(GL_UNPACK_SKIP_ROWS, skip_rows);
         glPixelStorei(GL_UNPACK_SKIP_PIXELS, skip_pixels);
+        glPixelStorei(GL_UNPACK_SWAP_BYTES, swap_bytes);
         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texture));
         bind_buffer(kPixelUnpackBuffer, static_cast<GLuint>(buffer));
     }
@@ -274,62 +284,143 @@ bool client_crop(HWND hwnd, SizeInt32 size, Crop& crop) {
     return true;
 }
 
-struct MonitorNames {
-    std::vector<std::wstring> names;
-    bool failed = false;
+// An FP16 render target independent of the window's 8-bit WGL back buffer.
+// Both transfers use identical shaders and scRGB data. Only compatibility
+// mode reads GL pixels back to the CPU before submission to DXGI.
+struct HdrTarget {
+    using Generate = void (APIENTRY*)(GLsizei, GLuint*);
+    using Delete = void (APIENTRY*)(GLsizei, const GLuint*);
+    using Bind = void (APIENTRY*)(GLenum, GLuint);
+    using Attach = void (APIENTRY*)(GLenum, GLenum, GLenum, GLuint, GLint);
+    using Check = GLenum (APIENTRY*)(GLenum);
+    static constexpr GLenum fb = 0x8D40, draw = 0x8CA9, read = 0x8CA8, attachment = 0x8CE0;
+
+    Generate gen = nullptr;
+    Delete remove = nullptr;
+    Bind bind = nullptr, bind_buffer = nullptr;
+    Attach attach = nullptr;
+    Check check = nullptr;
+    GLuint texture = 0, fbo = 0;
+    GLint old_read = 0, old_draw = 0;
+    UINT width = 0, height = 0;
+    bool bound = false, locked = false, ready = false;
+    com_ptr<ID3D11Texture2D> gpu;
+    HANDLE object = nullptr;
+    std::vector<uint16_t> cpu;
+    lumatape::HdrSwapchain output;
+
+    void load() {
+        gen = gl_proc<Generate>("glGenFramebuffers");
+        remove = gl_proc<Delete>("glDeleteFramebuffers");
+        bind = gl_proc<Bind>("glBindFramebuffer");
+        bind_buffer = gl_proc<Bind>("glBindBuffer");
+        attach = gl_proc<Attach>("glFramebufferTexture2D");
+        check = gl_proc<Check>("glCheckFramebufferStatus");
+        require(gen && remove && bind && bind_buffer && attach && check, "Missing HDR framebuffer entry points");
+    }
+
+    void unbind(const Interop& api, HANDLE owner) {
+        if (bound) {
+            bind(read, old_read);
+            bind(draw, old_draw);
+            bound = false;
+        }
+        if (locked) {
+            check_win32(api.unlock(owner, 1, &object), "Unlock HDR output");
+            locked = false;
+        }
+    }
+
+    void reset(const Interop& api, HANDLE owner) {
+        ready = false;
+        unbind(api, owner);
+        if (fbo) { remove(1, &fbo); fbo = 0; }
+        if (object) {
+            check_win32(api.unregister_object(owner, object), "Unregister HDR output");
+            object = nullptr;
+        }
+        if (texture) { glDeleteTextures(1, &texture); texture = 0; }
+        gpu = nullptr;
+        cpu.clear();
+        width = height = 0;
+    }
+
+    void begin(ID3D11Device* device, const Interop& api, HANDLE owner, UINT w, UINT h) {
+        require(!bound && !locked && w && h && w <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+            h <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, "Invalid HDR draw request");
+        ready = false;
+        const bool resized = w != width || h != height;
+        if (resized) {
+            reset(api, owner);
+            load();
+            gen(1, &fbo);
+            glGenTextures(1, &texture);
+            require(fbo && texture, "Cannot allocate HDR output names");
+            if (owner) {
+                D3D11_TEXTURE2D_DESC desc{};
+                desc.Width = w;
+                desc.Height = h;
+                desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+                desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                winrt::check_hresult(device->CreateTexture2D(&desc, nullptr, gpu.put()));
+                object = api.register_object(owner, gpu.get(), texture, GL_TEXTURE_2D, 0x0002 /* WGL_ACCESS_WRITE_DISCARD_NV */);
+                require(object != nullptr, "Cannot register HDR render target");
+            } else {
+                cpu.resize(static_cast<size_t>(w) * h * 4);
+                UploadState state(texture, 0);
+                glTexImage2D(GL_TEXTURE_2D, 0, kRGBA16F, w, h, 0, GL_RGBA, kHalfFloat, nullptr);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            }
+        }
+        if (owner) {
+            check_win32(api.lock(owner, 1, &object), "Lock HDR output");
+            locked = true;
+        }
+        glGetIntegerv(0x8CAA, &old_read);
+        glGetIntegerv(0x8CA6, &old_draw);
+        bind(fb, fbo);
+        bound = true;
+        if (resized) {
+            attach(fb, attachment, GL_TEXTURE_2D, texture, 0);
+            require(check(fb) == 0x8CD5, "HDR framebuffer is incomplete");
+        }
+        require(glGetError() == GL_NO_ERROR, "Cannot bind HDR target");
+        width = w;
+        height = h;
+    }
+
+    void finish(const Interop& api, HANDLE owner) {
+        if (!bound) return;
+        if (!owner) {
+            constexpr GLenum keys[] = {GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS,
+                GL_PACK_SKIP_ROWS, GL_PACK_SWAP_BYTES};
+            GLint saved[5]{}, buffer = 0;
+            glGetIntegerv(0x88ED, &buffer);
+            bind_buffer(0x88EB, 0);
+            for (int i = 0; i < 5; ++i) {
+                glGetIntegerv(keys[i], &saved[i]);
+                glPixelStorei(keys[i], i == 0 ? 1 : 0);
+            }
+            glReadPixels(0, 0, width, height, GL_RGBA, kHalfFloat, cpu.data());
+            for (int i = 0; i < 5; ++i) glPixelStorei(keys[i], saved[i]);
+            bind_buffer(0x88EB, buffer);
+        }
+        unbind(api, owner);
+        require(glGetError() == GL_NO_ERROR, "HDR rendering or readback failed");
+        ready = true;
+    }
 };
 
-BOOL CALLBACK collect_monitors(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
-    auto& result = *reinterpret_cast<MonitorNames*>(data);
-    MONITORINFOEXW info{};
-    info.cbSize = sizeof(info);
-    if (!GetMonitorInfoW(monitor, &info)) { result.failed = true; return FALSE; }
-    // A Win32 callback must never unwind a C++ exception through user32.
-    try { result.names.emplace_back(info.szDevice); }
-    catch (...) { result.failed = true; return FALSE; }
-    return TRUE;
-}
-
-void require_sdr(const RECT& client) {
-    MonitorNames monitors;
-    require(EnumDisplayMonitors(nullptr, &client, collect_monitors, reinterpret_cast<LPARAM>(&monitors)) &&
-        !monitors.failed && !monitors.names.empty(), "Cannot determine capture monitor color mode");
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
-    LONG status = ERROR_INSUFFICIENT_BUFFER;
-    // Display topology can change between the size query and QueryDisplayConfig.
-    for (int attempt = 0; attempt < 3 && status == ERROR_INSUFFICIENT_BUFFER; ++attempt) {
-        UINT32 path_count = 0, mode_count = 0;
-        status = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count);
-        require(status == ERROR_SUCCESS, "Cannot query active display topology for HDR detection");
-        paths.resize(path_count);
-        modes.resize(mode_count);
-        status = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(), nullptr);
-        if (status == ERROR_SUCCESS) { paths.resize(path_count); modes.resize(mode_count); }
+// Keep the stage prefix for localization and the specific failure in logs.
+template<typename F>
+void hdr_operation(const char* stage, F&& action) {
+    try { action(); }
+    catch (const winrt::hresult_error& e) {
+        throw std::runtime_error(std::string(stage) + " (HRESULT " + std::to_string(static_cast<int32_t>(e.code())) + ")");
     }
-    require(status == ERROR_SUCCESS, "Display topology changed during HDR detection; retry capture");
-    for (const auto& name : monitors.names) {
-        bool matched = false;
-        for (const auto& path : paths) {
-            DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
-            source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-            source.header.size = sizeof(source);
-            source.header.adapterId = path.sourceInfo.adapterId;
-            source.header.id = path.sourceInfo.id;
-            if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS || name != source.viewGdiDeviceName) continue;
-            matched = true;
-            DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO color{};
-            color.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
-            color.header.size = sizeof(color);
-            color.header.adapterId = path.targetInfo.adapterId;
-            color.header.id = path.targetInfo.id;
-            require(DisplayConfigGetDeviceInfo(&color.header) == ERROR_SUCCESS,
-                "Cannot verify SDR on the selected display; Full mode is unavailable");
-            require(!color.advancedColorEnabled,
-                "Full mode supports SDR only; HDR/Advanced Color is enabled on a source display");
-        }
-        require(matched, "Cannot match capture monitor to an active display color configuration");
-    }
+    catch (const std::exception& e) { throw std::runtime_error(std::string(stage) + ": " + e.what()); }
 }
 } // namespace
 
@@ -356,11 +447,26 @@ struct VhsCapture {
     std::shared_ptr<std::atomic_bool> source_closed = std::make_shared<std::atomic_bool>(false);
     winrt::event_token closed_token{};
     bool closed_subscribed = false;
+    lumatape::CaptureLifecycle lifecycle;
+    lumatape::CaptureStop stop;
+    std::exception_ptr stop_error;
     SizeInt32 pool_size{};
     Crop last_crop{};
     int64_t timestamp = 0;
     uint64_t serial = 0;
     RECT color_rect{};
+    bool color_aware = false;
+    lumatape::DisplayColor color{};
+    HdrTarget hdr_target;
+
+    DXGI_FORMAT format() const {
+        return color.hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+    }
+    DirectXPixelFormat pool_format() const {
+        return color.hdr ? DirectXPixelFormat::R16G16B16A16Float : DirectXPixelFormat::B8G8R8A8UIntNormalized;
+    }
+    UINT bytes_per_pixel() const { return color.hdr ? 8U : 4U; }
+
     int64_t next_color_check = 0;
     int64_t crop_mismatch_since = 0;
     Direct3D11CaptureFrame pending_frame{nullptr};
@@ -395,6 +501,11 @@ struct VhsCapture {
             "Capture must be used on its creating thread with the original OpenGL context current");
     }
 
+    lumatape::CaptureLifecycle::Call enter() {
+        check_context();
+        return lumatape::CaptureLifecycle::Call(lifecycle);
+    }
+
     void unlock() {
         if (!locked) return;
         if (!compatibility()) check_win32(interop.unlock(interop_device, 1, &interop_object), "wglDXUnlockObjectsNV");
@@ -413,14 +524,14 @@ struct VhsCapture {
         valid_frame = false;
     }
 
-    void create_texture(UINT width, UINT height) {
+    void create_texture(UINT width, UINT height, bool* registration_refused = nullptr) {
         if (width == texture_width && height == texture_height && texture && (compatibility() || interop_object)) return;
         destroy_texture();
         D3D11_TEXTURE2D_DESC description{};
         description.Width = width;
         description.Height = height;
         description.MipLevels = description.ArraySize = 1;
-        description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        description.Format = format();
         description.SampleDesc.Count = 1;
         description.Usage = compatibility() ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
         description.BindFlags = compatibility() ? 0 : D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
@@ -434,7 +545,8 @@ struct VhsCapture {
             require(glGetError() == GL_NO_ERROR, "OpenGL has an error before compatibility texture allocation");
             {
                 UploadState state(texture, 0);
-                glTexImage2D(GL_TEXTURE_2D, 0, kRGBA8, width, height, 0, kBGRA, GL_UNSIGNED_BYTE, nullptr);
+                glTexImage2D(GL_TEXTURE_2D, 0, color.hdr ? kRGBA16F : kRGBA8, width, height, 0,
+                    color.hdr ? GL_RGBA : kBGRA, color.hdr ? kHalfFloat : GL_UNSIGNED_BYTE, nullptr);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, kClampToEdge);
@@ -446,7 +558,8 @@ struct VhsCapture {
             return;
         }
         interop_object = interop.register_object(interop_device, shared_texture.get(), texture, GL_TEXTURE_2D, kReadOnly);
-        require(interop_object != nullptr, "D3D11 BGRA texture registration with OpenGL failed; use Lightweight");
+        if (!interop_object && registration_refused) *registration_refused = true;
+        require(interop_object != nullptr, "D3D11 capture texture registration with OpenGL failed; use Lightweight");
         check_win32(interop.lock(interop_device, 1, &interop_object), "Initial wglDXLockObjectsNV");
         locked = true;
         GLint old_texture = 0;
@@ -459,8 +572,14 @@ struct VhsCapture {
         GLint actual_width = 0, actual_height = 0;
         glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &actual_width);
         glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &actual_height);
+        GLint red_bits = 0, red_type = 0;
+        if (color.hdr) {
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_RED_SIZE, &red_bits);
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x8C10 /* GL_TEXTURE_RED_TYPE */, &red_type);
+        }
         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(old_texture));
         unlock();
+        require(!color.hdr || (red_bits == 16 && red_type == GL_FLOAT), "Capture texture is not FP16");
         require(actual_width == static_cast<GLint>(width) && actual_height == static_cast<GLint>(height),
             "OpenGL interop texture dimensions did not match the D3D11 resource");
         texture_width = width;
@@ -493,12 +612,16 @@ struct VhsCapture {
             if (preferred) adapters.insert(adapters.begin(), adapter);
             else adapters.push_back(adapter);
         }
+        bool probed_device = false;
+        bool only_sharing_refusals = true;
+        require(glGetError() == GL_NO_ERROR, "OpenGL error before capture adapter probe");
         for (const auto& adapter : adapters) {
             const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0};
             const HRESULT result = D3D11CreateDevice(adapter.get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 1, D3D11_SDK_VERSION,
                 device.put(), nullptr, context.put());
             if (FAILED(result)) { device = nullptr; context = nullptr; continue; }
+            probed_device = true;
             // WGC's internal worker and the host rendering thread share this
             // D3D device. Immediate-context access needs explicit protection.
             const auto multithread = context.as<ID3D11Multithread>();
@@ -506,23 +629,48 @@ struct VhsCapture {
             require(multithread->GetMultithreadProtected(), "D3D11 multithread protection is unavailable");
             if (!compatibility()) {
                 interop_device = interop.open(device.get());
-                if (!interop_device) { device = nullptr; context = nullptr; continue; }
+                if (!interop_device) {
+                    winrt::check_hresult(device->GetDeviceRemovedReason());
+                    device = nullptr;
+                    context = nullptr;
+                    continue;
+                }
             }
+            bool registration_refused = false;
             try {
                 // Opening a device alone is insufficient on hybrid-GPU systems:
-                // actually register, lock and unlock the exact BGRA texture type.
-                create_texture(2, 2);
+                // actually register, lock and unlock the exact capture and (for HDR) render formats.
+                create_texture(2, 2, &registration_refused);
+                if (color.hdr) {
+                    hdr_target.begin(device.get(), interop, interop_device, 2, 2);
+                    hdr_target.reset(interop, interop_device);
+                }
                 destroy_texture();
                 return;
             } catch (...) {
+                if (!registration_refused) only_sharing_refusals = false;
                 // If cleanup itself fails, do not continue with unsafe ownership.
+                hdr_target.reset(interop, interop_device);
                 destroy_texture();
+                // A failed GL registration or framebuffer probe can leave
+                // errors on this same context for the next adapter/transfer.
+                for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i) {}
+                winrt::check_hresult(device->GetDeviceRemovedReason());
                 if (interop_device) check_win32(interop.close(interop_device), "wglDXCloseDeviceNV after probe");
                 interop_device = nullptr;
                 context = nullptr;
                 device = nullptr;
             }
         }
+        require(probed_device, "No hardware D3D11 device is available for capture");
+        if (color.hdr) throw std::runtime_error(compatibility() ?
+            "Cannot prepare HDR capture on a source display: FP16 compatibility textures unavailable" :
+            "Cannot prepare HDR capture on a source display: FP16 GPU interop unavailable");
+        // A missing extension and a rejected device/texture are different.
+        // Only a narrow refusal by every usable device allows an Auto retry.
+        // Allocation, lock, validation or cleanup errors must remain visible.
+        if (!compatibility() && only_sharing_refusals)
+            throw std::runtime_error("BGRA GPU sharing refused on all available adapters");
         throw std::runtime_error(compatibility() ?
             "No hardware D3D11 adapter supports the compatibility staging/GL texture path" :
             "No hardware D3D11 adapter can share BGRA textures with the current OpenGL context; use Lightweight");
@@ -540,7 +688,8 @@ struct VhsCapture {
         require(target_pid && target_pid != GetCurrentProcessId(), "The application cannot capture its own window");
         RECT client{};
         require(get_client(hwnd, client), "The selected game has no visible client area");
-        require_sdr(client);
+        color = lumatape::display_color(client);
+        require(color_aware || !color.hdr, "Full mode supports SDR only; HDR is active on a source display");
         color_rect = client;
         next_color_check = qpc_100ns() + 10000000LL;
         const HRESULT apartment = RoInitialize(RO_INIT_MULTITHREADED);
@@ -564,14 +713,18 @@ struct VhsCapture {
         closed_subscribed = true;
         pool_size = item.Size();
         require(pool_size.Width > 0 && pool_size.Height > 0, "Capture source has an empty size");
-        pool = Direct3D11CaptureFramePool::CreateFreeThreaded(rt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, kBuffers, pool_size);
-        session = pool.CreateCaptureSession(item);
-        session.IsCursorCaptureEnabled(false);
-        require(!session.IsCursorCaptureEnabled(), "Windows did not disable cursor capture");
-        // The CPU path also needs a fresh source at each presentation. Its
-        // transfer rate is bounded by the host, with one readback in flight.
-        update_interval_us = configure_capture_interval(session);
-        session.StartCapture();
+        auto start = [&] {
+            pool = Direct3D11CaptureFramePool::CreateFreeThreaded(rt_device, pool_format(), kBuffers, pool_size);
+            session = pool.CreateCaptureSession(item);
+            session.IsCursorCaptureEnabled(false);
+            require(!session.IsCursorCaptureEnabled(), "Windows did not disable cursor capture");
+            // The CPU path also needs a fresh source at each presentation. Its
+            // transfer rate is bounded by the host, with one readback in flight.
+            update_interval_us = configure_capture_interval(session);
+            session.StartCapture();
+        };
+        if (color.hdr) hdr_operation("Cannot prepare HDR capture on a source display", start);
+        else start();
     }
 
     bool finish_readback(const RECT& current_client) {
@@ -604,18 +757,18 @@ struct VhsCapture {
                 ~Unmap() { if (context) context->Unmap(texture, 0); }
             } unmap{context.get(), shared_texture.get(), &telemetry.unmap_call_100ns};
             map_ready = qpc_100ns();
-            require(mapped.pData && mapped.RowPitch >= texture_width * 4 && mapped.RowPitch % 4 == 0,
+            require(mapped.pData && mapped.RowPitch >= texture_width * bytes_per_pixel() && mapped.RowPitch % bytes_per_pixel() == 0,
                 "Unexpected compatibility readback row pitch");
             if (geometry_matches) {
                 const int64_t prepare_started = qpc_100ns();
                 require(glGetError() == GL_NO_ERROR, "OpenGL has an error before compatibility upload");
                 int64_t restore_started = 0;
                 {
-                    UploadState state(texture, static_cast<GLint>(mapped.RowPitch / 4));
+                    UploadState state(texture, static_cast<GLint>(mapped.RowPitch / bytes_per_pixel()));
                     const int64_t upload_started = qpc_100ns();
                     telemetry.gl_prepare_100ns += std::max<int64_t>(0, upload_started - prepare_started);
                     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, texture_width, texture_height,
-                        kBGRA, GL_UNSIGNED_BYTE, mapped.pData);
+                        color.hdr ? GL_RGBA : kBGRA, color.hdr ? kHalfFloat : GL_UNSIGNED_BYTE, mapped.pData);
                     upload_elapsed = qpc_100ns() - upload_started;
                     telemetry.upload_call_100ns += std::max<int64_t>(0, upload_elapsed);
                     ++telemetry.uploads_this_acquire;
@@ -637,7 +790,7 @@ struct VhsCapture {
         if (!geometry_matches) { valid_frame = false; return false; }
         stats = {sizeof(stats), transfer, std::max<int64_t>(0, map_ready - pending_copy_started),
             std::max<int64_t>(0, upload_elapsed), std::max<int64_t>(0, transfer_elapsed),
-            static_cast<uint64_t>(texture_width) * texture_height * 4};
+            static_cast<uint64_t>(texture_width) * texture_height * bytes_per_pixel()};
         timestamp = pending_timestamp;
         last_crop = pending_crop;
         valid_frame = true;
@@ -668,7 +821,7 @@ struct VhsCapture {
                     latest.Close();
                     latest = nullptr;
                     valid_frame = false;
-                    pool.Recreate(rt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, kBuffers, size);
+                    pool.Recreate(rt_device, pool_format(), kBuffers, size);
                     pool_size = size;
                     return 0;
                 }
@@ -687,7 +840,7 @@ struct VhsCapture {
                 winrt::check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D), source.put_void()));
                 D3D11_TEXTURE2D_DESC source_desc{};
                 source->GetDesc(&source_desc);
-                require(source_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM && source_desc.SampleDesc.Count == 1 &&
+                require(source_desc.Format == format() && source_desc.SampleDesc.Count == 1 &&
                     crop.x + crop.width <= source_desc.Width && crop.y + crop.height <= source_desc.Height,
                     "Capture returned an unexpected texture format or size");
                 create_texture(crop.width, crop.height);
@@ -725,8 +878,8 @@ struct VhsCapture {
     }
 
     int32_t acquire(VhsCaptureFrame& out) {
-        check_context();
-        require(!locked, "Release the previous capture texture before acquiring another frame");
+        require(!locked && !hdr_target.locked, "Release the previous capture texture before acquiring another frame");
+        hdr_target.ready = false;
         // An empty frame pool is valid for static content, but not permission
         // to keep displaying a texture after the capture device was removed.
         winrt::check_hresult(device->GetDeviceRemovedReason());
@@ -739,7 +892,14 @@ struct VhsCapture {
         if (!get_client(hwnd, current_client)) { valid_frame = false; return 0; }
         const int64_t now = qpc_100ns();
         if (!EqualRect(&current_client, &color_rect) || now >= next_color_check) {
-            require_sdr(current_client);
+            const auto next = lumatape::display_color(current_client);
+            if (next.hdr != color.hdr || (next.hdr && next.white_milli != color.white_milli)) {
+                // Invalidate both CPU readback and repeat paths. No frame has
+                // been acquired yet. The host can safely retire the session.
+                valid_frame = false;
+                require(color_aware, "Full mode supports SDR only; HDR is active on a source display");
+                return 2;
+            }
             color_rect = current_client;
             next_color_check = now + 10000000LL;
         }
@@ -756,6 +916,9 @@ struct VhsCapture {
         }
         bool updated = false;
         if (latest) {
+            last_source_received = qpc_100ns();
+            const auto received_timestamp = latest.SystemRelativeTime().count();
+            telemetry.incoming_age_100ns = std::max<int64_t>(0, last_source_received - received_timestamp);
             const auto size = latest.ContentSize();
             if (size.Width <= 0 || size.Height <= 0) { latest.Close(); valid_frame = false; return 0; }
             if (size.Width != pool_size.Width || size.Height != pool_size.Height) {
@@ -764,7 +927,7 @@ struct VhsCapture {
                 latest.Close();
                 latest = nullptr;
                 valid_frame = false;
-                pool.Recreate(rt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, kBuffers, size);
+                pool.Recreate(rt_device, pool_format(), kBuffers, size);
                 pool_size = size;
                 return 0;
             }
@@ -783,21 +946,27 @@ struct VhsCapture {
             winrt::check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D), source.put_void()));
             D3D11_TEXTURE2D_DESC source_desc{};
             source->GetDesc(&source_desc);
-            require(source_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM && source_desc.SampleDesc.Count == 1 &&
+            require(source_desc.Format == format() && source_desc.SampleDesc.Count == 1 &&
                 crop.x + crop.width <= source_desc.Width && crop.y + crop.height <= source_desc.Height,
                 "Capture returned an unexpected texture format or size");
             create_texture(crop.width, crop.height);
             const D3D11_BOX box{crop.x, crop.y, 0, crop.x + crop.width, crop.y + crop.height, 1};
+            const auto copy_started = qpc_100ns();
             context->CopySubresourceRegion(shared_texture.get(), 0, 0, 0, 0, source.get(), 0, &box);
+            const auto flush_started = qpc_100ns();
+            telemetry.copy_submit_100ns = std::max<int64_t>(0, flush_started - copy_started);
             context->Flush();
+            telemetry.flush_call_100ns = std::max<int64_t>(0, qpc_100ns() - flush_started);
             winrt::check_hresult(device->GetDeviceRemovedReason());
             // WGL lock transfers ownership and synchronizes the GPU copy before
             // GL samples it. Keep the WGC frame alive until that handoff completes.
             check_win32(interop.lock(interop_device, 1, &interop_object), "wglDXLockObjectsNV");
             locked = true;
-            timestamp = latest.SystemRelativeTime().count();
+            timestamp = received_timestamp;
             source = nullptr;
+            const auto close_started = qpc_100ns();
             latest.Close();
+            telemetry.frame_close_100ns = std::max<int64_t>(0, qpc_100ns() - close_started);
             valid_frame = true;
             last_crop = crop;
             ++serial;
@@ -820,9 +989,55 @@ struct VhsCapture {
         return 1;
     }
 
+    // Called with no further acquisition in flight. Only the WGC objects
+    // are agile. GL locks, DXGI output and device cleanup stay on the owner.
+    static unsigned __stdcall stop_wgc(void* data) noexcept {
+        auto& self = *static_cast<VhsCapture*>(data);
+        const auto attempt = [&self](auto&& action) noexcept {
+            try { action(); }
+            catch (...) {
+                if (!self.stop_error) self.stop_error = std::current_exception();
+            }
+        };
+        const auto hr = RoInitialize(RO_INIT_MULTITHREADED);
+        if (FAILED(hr)) {
+            attempt([&] { winrt::check_hresult(hr); });
+            return 1;
+        }
+        // A disappearing HWND and the WGC Closed event are asynchronous.
+        // On a fast teardown (notably swap interval 0) Windows can still be
+        // closing this capture itself. Give it a bounded chance to deliver
+        // Closed before revoking the handler and issuing our own Stop RPC.
+        if (self.closed_subscribed && self.session && !IsWindow(self.hwnd)) {
+            const auto deadline = GetTickCount64() + 200;
+            while (!self.source_closed->load() && GetTickCount64() < deadline) Sleep(2);
+        }
+        if (self.closed_subscribed) {
+            attempt([&] { self.item.Closed(self.closed_token); });
+            self.closed_subscribed = false;
+        }
+        // Release the last CPU staging source BEFORE stopping the producer.
+        if (self.pending_frame) {
+            attempt([&] { self.pending_frame.Close(); });
+            self.pending_frame = nullptr;
+        }
+        if (self.session) {
+            attempt([&] { self.session.Close(); });
+            self.session = nullptr;
+        }
+        if (self.pool) {
+            attempt([&] { self.pool.Close(); });
+            self.pool = nullptr;
+        }
+        self.item = nullptr;
+        RoUninitialize();
+        return 0;
+    }
+
     void close() {
         require(GetCurrentThreadId() == thread_id, "Close capture on its creating thread");
         if (interop_device || interop_object || texture || locked) check_context();
+        const lumatape::CaptureLifecycle::Call closing(lifecycle, true);
         std::exception_ptr first_failure;
         const auto attempt = [&first_failure](auto&& action) {
             try { action(); return true; }
@@ -831,18 +1046,22 @@ struct VhsCapture {
                 return false;
             }
         };
-        if (closed_subscribed) {
-            attempt([&] { item.Closed(closed_token); });
-            closed_subscribed = false;
+        // A timed-out stop owns only the agile WGC objects. Do not read,
+        // mutate or destroy any of them until its thread has exited.
+        if (stop.pending() || session || pool || item || pending_frame) {
+            if (!stop.pending() && context) context->Flush();
+            stop.run(stop_wgc, this);
+            if (stop_error) {
+                first_failure = std::exchange(stop_error, nullptr);
+                if (session || pool || item || pending_frame) std::rethrow_exception(first_failure);
+            }
         }
-        if (session) { attempt([&] { session.Close(); }); session = nullptr; }
-        if (pending_frame) { attempt([&] { pending_frame.Close(); }); pending_frame = nullptr; }
-        if (pool) { attempt([&] { pool.Close(); }); pool = nullptr; }
-        item = nullptr;
         // Always stop acquisition even if session close reports an error. GPU
         // resources, however, MUST remain alive if ownership release fails.
         // Never delete a locked or still-registered resource to force cleanup.
-        if (attempt([&] { destroy_texture(); })) {
+        const bool hdr_released = attempt([&] { hdr_target.reset(interop, interop_device); });
+        attempt([&] { hdr_target.output.close(); });
+        if (attempt([&] { destroy_texture(); }) && hdr_released) {
             if (interop_device && attempt([&] {
                 check_win32(interop.close(interop_device), "wglDXCloseDeviceNV");
             })) interop_device = nullptr;
@@ -864,7 +1083,8 @@ struct VhsCapture {
 uint32_t VHS_CALL vhs_capture_abi_version(void) { return 1; }
 
 int32_t VHS_CALL vhs_capture_interval_us(VhsCapture* capture) {
-    if (!capture || capture->thread_id != GetCurrentThreadId() || capture->gl_context != wglGetCurrentContext())
+    if (!capture || capture->thread_id != GetCurrentThreadId() || capture->gl_context != wglGetCurrentContext() ||
+        !capture->lifecycle.accepts())
         return -1;
     return capture->update_interval_us;
 }
@@ -874,11 +1094,17 @@ int32_t VHS_CALL vhs_capture_open(uintptr_t hwnd, VhsCapture** out_capture, char
 }
 
 int32_t VHS_CALL vhs_capture_open_ex(uintptr_t hwnd, uint32_t transfer, VhsCapture** out_capture, char* error, uint32_t capacity) {
+    return vhs_capture_open_color(hwnd, transfer, nullptr, out_capture, error, capacity);
+}
+
+int32_t VHS_CALL vhs_capture_open_color(uintptr_t hwnd, uint32_t transfer, uint32_t* white_milli,
+    VhsCapture** out_capture, char* error, uint32_t capacity) {
     return boundary(error, capacity, [&]() -> int32_t {
         require(out_capture != nullptr && *out_capture == nullptr, "Output capture handle must point to NULL");
         require(transfer == VHS_CAPTURE_TRANSFER_GPU || transfer == VHS_CAPTURE_TRANSFER_COMPATIBILITY,
             "Unknown capture transfer mode");
         auto capture = std::make_unique<VhsCapture>();
+        capture->color_aware = white_milli != nullptr;
         try { capture->open(reinterpret_cast<HWND>(hwnd), transfer); }
         catch (...) {
             const auto open_failure = std::current_exception();
@@ -891,6 +1117,7 @@ int32_t VHS_CALL vhs_capture_open_ex(uintptr_t hwnd, uint32_t transfer, VhsCaptu
             }
             std::rethrow_exception(open_failure);
         }
+        if (white_milli) *white_milli = capture->color.hdr ? capture->color.white_milli : 0;
         *out_capture = capture.release();
         return 1;
     });
@@ -899,7 +1126,7 @@ int32_t VHS_CALL vhs_capture_open_ex(uintptr_t hwnd, uint32_t transfer, VhsCaptu
 int32_t VHS_CALL vhs_capture_get_stats(VhsCapture* capture, VhsCaptureStats* stats, char* error, uint32_t capacity) {
     return boundary(error, capacity, [&]() -> int32_t {
         require(capture && stats && stats->struct_size == sizeof(VhsCaptureStats), "Invalid capture handle or statistics ABI size");
-        capture->check_context();
+        const auto call = capture->enter();
         *stats = capture->stats;
         return 1;
     });
@@ -910,7 +1137,7 @@ int32_t VHS_CALL vhs_capture_get_telemetry_v1(VhsCapture* capture, VhsCaptureTel
     return boundary(error, capacity, [&]() -> int32_t {
         require(capture && telemetry && telemetry->struct_size == sizeof(VhsCaptureTelemetryV1),
             "Invalid capture handle or telemetry v1 ABI size");
-        capture->check_context();
+        const auto call = capture->enter();
         *telemetry = capture->telemetry;
         return 1;
     });
@@ -919,7 +1146,7 @@ int32_t VHS_CALL vhs_capture_get_telemetry_v1(VhsCapture* capture, VhsCaptureTel
 int32_t VHS_CALL vhs_capture_acquire(VhsCapture* capture, VhsCaptureFrame* frame, char* error, uint32_t capacity) {
     return boundary(error, capacity, [&]() -> int32_t {
         require(capture && frame && frame->struct_size == sizeof(VhsCaptureFrame), "Invalid capture handle or frame ABI size");
-        capture->check_context();
+        const auto call = capture->enter();
         capture->begin_telemetry();
         try {
             const auto result = capture->acquire(*frame);
@@ -935,7 +1162,7 @@ int32_t VHS_CALL vhs_capture_acquire(VhsCapture* capture, VhsCaptureFrame* frame
 int32_t VHS_CALL vhs_capture_can_reuse_idle(VhsCapture* capture, char* error, uint32_t capacity) {
     return boundary(error, capacity, [&]() -> int32_t {
         require(capture != nullptr, "Capture handle is NULL");
-        capture->check_context();
+        const auto call = capture->enter();
         require(capture->locked, "Idle reuse must be checked before releasing the acquired texture");
         winrt::check_hresult(capture->device->GetDeviceRemovedReason());
         DWORD pid = 0;
@@ -951,11 +1178,62 @@ int32_t VHS_CALL vhs_capture_can_reuse_idle(VhsCapture* capture, char* error, ui
     });
 }
 
+int32_t VHS_CALL vhs_capture_begin_hdr(VhsCapture* capture, uintptr_t overlay, uint32_t width,
+    uint32_t height, char* error, uint32_t capacity) {
+    return boundary(error, capacity, [&]() -> int32_t {
+        require(capture != nullptr, "Capture handle is NULL");
+        const auto call = capture->enter();
+        require(capture->color.hdr && capture->locked, "HDR output requires an acquired HDR frame");
+        const auto window = reinterpret_cast<HWND>(overlay);
+        DWORD pid = 0;
+        require(window && GetWindowThreadProcessId(window, &pid) == capture->thread_id &&
+            pid == GetCurrentProcessId(), "Invalid HDR overlay");
+        auto& target = capture->hdr_target;
+        hdr_operation("Cannot prepare HDR output", [&] {
+            target.output.prepare(capture->device.get(), window, width, height);
+            try { target.begin(capture->device.get(), capture->interop, capture->interop_device, width, height); }
+            catch (...) {
+                target.unbind(capture->interop, capture->interop_device);
+                throw;
+            }
+        });
+        return 1;
+    });
+}
+
+int32_t VHS_CALL vhs_capture_present_hdr(VhsCapture* capture, uint32_t vsync, char* error, uint32_t capacity) {
+    return boundary(error, capacity, [&]() -> int32_t {
+        require(capture != nullptr, "Capture handle is NULL");
+        const auto call = capture->enter();
+        require(!capture->locked && capture->hdr_target.ready && vsync <= 1, "No completed HDR frame");
+        auto& target = capture->hdr_target;
+        target.ready = false;
+        hdr_operation("Cannot prepare HDR output", [&] {
+            target.output.present(capture->context.get(), target.gpu.get(),
+                capture->compatibility() ? target.cpu.data() : nullptr, vsync != 0);
+        });
+        return 1;
+    });
+}
+
 int32_t VHS_CALL vhs_capture_release(VhsCapture* capture, char* error, uint32_t capacity) {
     return boundary(error, capacity, [&]() -> int32_t {
         require(capture != nullptr, "Capture handle is NULL");
-        capture->check_context();
-        capture->unlock();
+        const auto call = capture->enter();
+        auto& target = capture->hdr_target;
+        std::exception_ptr failure;
+        try {
+            if (target.bound || target.locked) hdr_operation("Cannot prepare HDR output", [&] {
+                if (target.bound) target.finish(capture->interop, capture->interop_device);
+                else target.unbind(capture->interop, capture->interop_device);
+            });
+        } catch (...) { failure = std::current_exception(); }
+        try { capture->unlock(); }
+        catch (...) { if (!failure) failure = std::current_exception(); }
+        if (failure) {
+            target.ready = false;
+            std::rethrow_exception(failure);
+        }
         return 1;
     });
 }

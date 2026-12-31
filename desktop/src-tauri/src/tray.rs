@@ -165,6 +165,7 @@ struct Handles {
     icon: TrayIcon,
     menu: Menu<tauri::Wry>,
     status: MenuItem<tauri::Wry>,
+    testcard: MenuItem<tauri::Wry>,
     power: MenuItem<tauri::Wry>,
     power_wants_off: bool,
     error: MenuItem<tauri::Wry>,
@@ -260,11 +261,35 @@ impl Controller {
         &self.cancel_epoch
     }
 
+    fn action_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire) || self.emergency_busy.load(Ordering::Acquire)
+    }
+
+    fn admit_action(&self, epoch: u64) -> Result<(), String> {
+        if self.busy.swap(true, Ordering::AcqRel) {
+            return Err(crate::i18n::text(
+                "Дождитесь завершения предыдущего действия.",
+                "Wait for the previous action to finish.",
+            )
+            .into());
+        }
+        // Off has its own slot so it can interrupt work. Check its ownership
+        // after ordinary admission, including commands carrying the new epoch
+        // while the engine is still restoring a window or display.
+        if self.emergency_busy.load(Ordering::Acquire)
+            || epoch != self.cancel_epoch.load(Ordering::Acquire)
+        {
+            self.busy.store(false, Ordering::Release);
+            return Err(cancelled().into());
+        }
+        Ok(())
+    }
+
     // Sample ownership before reading the engine. A snapshot taken during
     // preparation may precede the actual switch and have no deadline yet.
     fn idle_display_ticket(&self) -> u64 {
         let ticket = self.display_change.ticket();
-        if self.busy.load(Ordering::Acquire) {
+        if self.action_busy() {
             0
         } else {
             ticket
@@ -272,7 +297,7 @@ impl Controller {
     }
 
     fn reconcile_display(&self, ticket: u64, pending: bool) {
-        if !pending && !self.busy.load(Ordering::Acquire) {
+        if !pending && !self.action_busy() {
             self.display_change.clear(ticket);
         }
     }
@@ -344,16 +369,17 @@ fn build(app: &AppHandle) -> Result<Handles, String> {
         None::<&str>,
     )
     .map_err(|e| e.to_string())?;
+    let testcard = item(
+        app,
+        "testcard",
+        crate::i18n::text("Тестовая сцена", "Test scene"),
+        true,
+    )?;
     service
         .append_items(&[
             &autostart,
             &PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?,
-            &item(
-                app,
-                "testcard",
-                crate::i18n::text("Тестовая сцена", "Test scene"),
-                true,
-            )?,
+            &testcard,
             &item(
                 app,
                 "hotkey-test",
@@ -411,6 +437,15 @@ fn build(app: &AppHandle) -> Result<Handles, String> {
         ],
     )
     .map_err(|e| e.to_string())?;
+    if crate::vulkan::available(&app.state::<Host>().engine_directory) {
+        let launch = item(
+            app,
+            crate::vulkan::ACTION,
+            crate::i18n::text("Запустить через Vulkan…", "Launch with Vulkan…"),
+            true,
+        )?;
+        service.insert(&launch, 3).map_err(|e| e.to_string())?;
+    }
     let icon = TrayIconBuilder::with_id(ID)
         .icon(
             app.default_window_icon()
@@ -443,6 +478,7 @@ fn build(app: &AppHandle) -> Result<Handles, String> {
         icon,
         menu,
         status,
+        testcard,
         power,
         power_wants_off: false,
         error,
@@ -654,8 +690,7 @@ fn autostart_event(app: &AppHandle) {
             let _ = handles.autostart.set_checked(status.enabled);
             // Unavailable copies retain a clickable explanation; no writes occur.
             let _ = handles.autostart.set_enabled(
-                state.terminal.load(Ordering::Acquire) == 0
-                    && !state.tray.busy.load(Ordering::Acquire),
+                state.terminal.load(Ordering::Acquire) == 0 && !state.tray.action_busy(),
             );
         };
     });
@@ -746,12 +781,14 @@ fn publish_refresh(
                 }
                 let mut handles = state.tray.handles.lock().unwrap();
                 if let Some(h) = handles.as_mut() {
-                    let busy = state.tray.busy.load(Ordering::Acquire);
+                    let busy = state.tray.action_busy();
                     let update = (|| -> Result<(), String> {
                         h.sync_status(&data.model.status)?;
                         h.sync_power((!busy).then_some(&data.model))
                             .map_err(|e| e.to_string())?;
                         h.sync_confirmation(data.model.confirmation_pending, busy)?;
+                        h.testcard.set_text(data.model.testcard_label.as_str())
+                            .map_err(|e| e.to_string())?;
                         h.sources
                             .menu
                             .set_enabled(true)
@@ -760,7 +797,12 @@ fn publish_refresh(
                             .menu
                             .set_enabled(true)
                             .map_err(|e| e.to_string())?;
-                        h.sources.sync(&target, &data.model.sources, busy)?;
+                        let mut sources=data.model.sources.clone();
+                        if data.model.automatic.checked == Some(true) {
+                            for entry in &mut sources {entry.checked=Some(false);}
+                        }
+                        sources.insert(0,data.model.automatic.clone());
+                        h.sources.sync(&target, &sources, busy)?;
                         h.effects.sync(&target, &data.model.effects, busy)?;
                         h.error
                             .set_enabled(state.tray.last_error.lock().unwrap().is_some())
@@ -932,6 +974,38 @@ fn confirmation_payload(token: Option<&str>, snapshot: &Value) -> Result<Value, 
     Ok(json!({"confirmation_deadline": token}))
 }
 
+// Both the countdown's Revert and an ordinary Restore use format:off.
+// A delayed click must not revert a newer change, or a mode already kept.
+fn check_restore_intent(
+    action: &Action,
+    expected: &str,
+    token: Option<&str>,
+    snapshot: &Value,
+) -> Result<(), String> {
+    if !matches!(action, Action::Format(method) if method == "off") {
+        return Ok(());
+    }
+    if token.is_some() || !snapshot["confirmation_deadline"].is_null() {
+        confirmation_payload(token, snapshot)?;
+        if expected.is_empty() {
+            return Ok(());
+        }
+    }
+    // A window can disappear from the catalogue while staying selected
+    // (for example during Alt+Tab). Check the engine's exact selection too.
+    if !snapshot["source"].is_null() {
+        let live = Action::Source(tray_model::source_key(&snapshot["source"])?).id();
+        if live != expected {
+            return Err(crate::i18n::text(
+                "Окно игры изменилось. Проверьте выбор и повторите команду.",
+                "The game window changed. Check the selected window and try again.",
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 // Only the native menu has a toggle. The settings window already sends an
 // explicit Start or Off based on its own (possibly newer) snapshot.
 fn clicked_action(id: &str, tray_wants_off: bool, busy: bool) -> &str {
@@ -965,13 +1039,37 @@ fn selected_source(entries: &[Entry]) -> &str {
 // A tray selection can change between a WebView poll and a click (and vice
 // versa) without advancing the emergency counter. The engine's config CAS is
 // built from a later read, so also bind the click to the displayed window ID.
+fn check_click_source(action: &Action, expected: &str, model: &MenuModel) -> Result<(), String> {
+    // Power may arm the active-window policy without a current source. A
+    // regular Power request remains bound to its original live window.
+    if *action == Action::Power
+        && model.automatic.checked == Some(true)
+        && expected.is_empty()
+        && selected_source(&model.sources).is_empty()
+    {
+        return Ok(());
+    }
+    check_source_intent(action, expected, &model.sources)
+}
+
 fn check_source_intent(action: &Action, expected: &str, entries: &[Entry]) -> Result<(), String> {
     match action {
-        Action::Off | Action::Source(_) | Action::Monitor(_) | Action::Hotkeys(_) => return Ok(()),
-        Action::Format(method) if method == "off" => return Ok(()),
+        Action::Off
+        | Action::Follow
+        | Action::Source(_)
+        | Action::Monitor(_)
+        | Action::Hotkeys(_) => return Ok(()),
+        // An absent window must not strand its recovery. With another
+        // selection, however, an old Restore button has no authority over it.
+        Action::Format(method) if method == "off" && selected_source(entries).is_empty() => {
+            return Ok(())
+        }
         _ => {}
     }
-    let requires_window = matches!(action, Action::Power | Action::Format(_));
+    let requires_window = matches!(
+        action,
+        Action::Power | Action::Format(_) | Action::Fullscreen(_)
+    );
     if expected != selected_source(entries) || (requires_window && expected.is_empty()) {
         return Err(crate::i18n::text(
             "Окно игры изменилось. Проверьте выбор и повторите команду.",
@@ -1005,7 +1103,7 @@ fn dispatch(app: &AppHandle, id: &str) {
             .unwrap()
             .as_ref()
             .is_none_or(|h| h.power_wants_off),
-        state.tray.busy.load(Ordering::Acquire),
+        state.tray.action_busy(),
     );
     let (sequence, expected_source, confirmation_token) = state
         .tray
@@ -1059,7 +1157,6 @@ pub async fn execute(
     let epoch = intent_epoch.unwrap_or_else(|| state.tray.cancel_epoch.load(Ordering::Acquire));
     let off = id == "model:off";
     if off || id == "quit" {
-        cancel_pending_actions(&state);
         if off && state.tray.emergency_busy.swap(true, Ordering::AcqRel) {
             return Err(crate::i18n::text(
                 "Отключение уже выполняется.",
@@ -1067,17 +1164,21 @@ pub async fn execute(
             )
             .into());
         }
+        cancel_pending_actions(&state);
         let display_ticket = state.tray.display_change.ticket();
         let result = if id == "quit" {
             crate::quit_host(app).await
         } else {
-            engine_call(app, "emergency", Value::Null).await.map(|_| ())
+            engine_call(app, "emergency", json!({"session_only":true}))
+                .await
+                .map(|_| ())
         };
-        state.tray.emergency_busy.store(false, Ordering::Release);
         if result.is_ok() {
             state.tray.display_change.clear(display_ticket);
         }
-        if id != "quit" {
+        if off {
+            state.tray.emergency_busy.store(false, Ordering::Release);
+            state.tray.invalidate();
             refresh(app).await;
         }
         return result;
@@ -1092,13 +1193,7 @@ pub async fn execute(
     if epoch != state.tray.cancel_epoch.load(Ordering::Acquire) {
         return Err(cancelled().into());
     }
-    if state.tray.busy.swap(true, Ordering::AcqRel) {
-        return Err(crate::i18n::text(
-            "Дождитесь завершения предыдущего действия.",
-            "Wait for the previous action to finish.",
-        )
-        .into());
-    }
+    state.tray.admit_action(epoch)?;
     // Check after acquiring the shared slot: another display action may have
     // completed between our first state read and admission. This includes
     // preparation before the UI has received a confirmation snapshot. Off/quit
@@ -1116,7 +1211,7 @@ pub async fn execute(
     let target = app.clone();
     let _ = app.run_on_main_thread(move || {
         let state = target.state::<Host>();
-        if state.tray.busy.load(Ordering::Acquire) {
+        if state.tray.action_busy() {
             if let Some(h) = state.tray.handles.lock().unwrap().as_mut() {
                 let _ = h.sync_power(None);
                 let _ = h.confirm.set_enabled(false);
@@ -1166,10 +1261,14 @@ pub async fn settings_data(app: &AppHandle, catalogues: bool) -> Result<Value, S
         .tray
         .reconcile_display(display_ticket, data.model.confirmation_pending);
     let autostart = state.autostart.status(app);
+    let bundled_addon = state
+        .engine_directory
+        .parent()
+        .is_some_and(|root| root.join("add-ons/LumaTape.addon64").is_file());
     Ok(
         json!({"language":crate::i18n::language().code(), "version":env!("CARGO_PKG_VERSION"),
-        "model":data.model, "snapshot":data.snapshot, "intent_epoch":epoch,
-        "busy":state.tray.busy.load(Ordering::Acquire), "updates":state.updates.status(),
+        "model":data.model, "snapshot":data.snapshot, "intent_epoch":epoch, "bundled_addon":bundled_addon,
+        "busy":state.tray.action_busy(), "updates":state.updates.status(),
         "autostart":{"enabled":autostart.enabled,"can_toggle":autostart.can_toggle,"reason":autostart.reason}}),
     )
 }
@@ -1206,7 +1305,7 @@ async fn perform(
         }
         let initial = read_data(app).await?;
         check_intent(app, epoch, sequence, initial.model.emergency_sequence)?;
-        check_source_intent(&action, expected_source, &initial.model.sources)?;
+        check_click_source(&action, expected_source, &initial.model)?;
         let sequence = Some(initial.model.emergency_sequence);
         if system {
             // Build and show before changing display geometry. No countdown is
@@ -1215,7 +1314,8 @@ async fn perform(
         }
         let data = read_data(app).await?;
         check_intent(app, epoch, sequence, data.model.emergency_sequence)?;
-        check_source_intent(&action, expected_source, &data.model.sources)?;
+        check_click_source(&action, expected_source, &data.model)?;
+        check_restore_intent(&action, expected_source, confirmation_token, &data.snapshot)?;
         check_power_intent(&action, data.model.wants_off)?;
         let mutation = tray_model::plan(
             &action,
@@ -1238,6 +1338,7 @@ async fn perform(
             engine_call(app, "confirm", payload).await?;
         }
         "import" => import(app, epoch, sequence, expected_source).await?,
+        crate::vulkan::ACTION => launch_vulkan(app, epoch, sequence).await?,
         "diagnostics" => {
             let data = engine_call(app, "diagnostics", Value::Null).await?;
             copy(serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?).await?;
@@ -1357,6 +1458,41 @@ async fn perform(
     }
     Ok(())
 }
+// Keep the game picker behind the native menu. The settings IPC allowlist
+// excludes this action and the selected path never goes through the WebView.
+async fn launch_vulkan(app: &AppHandle, epoch: u64, sequence: Option<u64>) -> Result<(), String> {
+    let before = engine_call(app, "snapshot", Value::Null).await?;
+    let current = before["emergency_sequence"]
+        .as_u64()
+        .ok_or_else(cancelled)?;
+    check_intent(app, epoch, sequence, current)?;
+    tray_model::check_vulkan(&before["config"])?;
+    let path = tauri::async_runtime::spawn_blocking(native_dialog::pick_vulkan_game)
+        .await
+        .map_err(|e| e.to_string())??;
+    let Some(path) = path else { return Ok(()) };
+    let after = engine_call(app, "snapshot", Value::Null).await?;
+    let latest = after["emergency_sequence"].as_u64().ok_or_else(cancelled)?;
+    check_intent(app, epoch, Some(current), latest)?;
+    tray_model::check_vulkan(&after["config"])?;
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Host>();
+        crate::vulkan::launch(&state.engine_directory, &path, || {
+            if state.terminal.load(Ordering::Acquire) != 0 {
+                return Err(crate::i18n::text(
+                    "LumaTape закрывается или обновляется.",
+                    "LumaTape is closing or updating.",
+                )
+                .into());
+            }
+            check_intent(&app, epoch, Some(current), latest)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 async fn import(
     app: &AppHandle,
     epoch: u64,
@@ -1405,8 +1541,13 @@ async fn import(
         expected_source.is_empty() || selected_source(&data.model.sources) != expected_source;
     let needs_distortion = imported["shader"]["coordinates"] == "warp"
         && data.snapshot["config"]["input_mode"] != "keyboard-gamepad";
-    if needs_game || needs_distortion {
+    let needs_capture = !tray_model::window_capture(&data.snapshot["config"]);
+    if needs_game || needs_distortion || needs_capture {
         let mut message = crate::i18n::text("Эффект добавлен.", "Effect added.").to_owned();
+        if needs_capture {
+            message.push(' ');
+            message.push_str(tray_model::capture_hint());
+        }
         if needs_game {
             message.push_str(crate::i18n::text(
                 " Выберите окно игры на вкладке «Игра».",
@@ -1441,6 +1582,46 @@ async fn import(
 #[cfg(test)]
 mod display_tests {
     use super::*;
+
+    #[test]
+    fn restore_requires_the_shown_display_change_even_if_the_source_is_unchanged() {
+        let old = "2026-10-11T00:00:15.523456788Z";
+        let new = "2026-10-11T00:00:15.523456789Z";
+        let restore = Action::Format("off".into());
+        let shown = Action::Source("window:0x11:22:33".into()).id();
+        let mut snapshot = json!({"confirmation_deadline":new,"source":{"hwnd":"0x11","pid":22,"process_created":"33","title":"Game"}});
+        assert!(check_restore_intent(&restore, &shown, Some(new), &snapshot).is_ok());
+        // While Alt+Tab hides the only game, the exact countdown still
+        // identifies the display change to undo.
+        assert!(check_restore_intent(&restore, "", Some(new), &snapshot).is_ok());
+        assert!(check_restore_intent(&restore, &shown, Some(old), &snapshot).is_err());
+        assert!(check_restore_intent(&restore, &shown, None, &snapshot).is_err());
+        snapshot["confirmation_deadline"] = Value::Null;
+        assert!(check_restore_intent(&restore, &shown, Some(new), &snapshot).is_err());
+        assert!(check_restore_intent(&restore, &shown, None, &snapshot).is_ok());
+        snapshot["source"]["process_created"] = json!("34");
+        assert!(check_restore_intent(&restore, &shown, None, &snapshot).is_err());
+        snapshot["source"] = Value::Null;
+        assert!(check_restore_intent(&restore, &shown, None, &snapshot).is_ok());
+    }
+
+    #[test]
+    fn commands_during_emergency_cannot_take_the_ordinary_slot() {
+        let tray = Controller::new();
+        tray.emergency_busy.store(true, Ordering::Release);
+        tray.cancel_epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(tray.action_busy());
+        for epoch in [0, 1] {
+            assert!(tray.admit_action(epoch).is_err());
+            assert!(!tray.busy.load(Ordering::Acquire));
+        }
+        tray.emergency_busy.store(false, Ordering::Release);
+        assert!(tray.admit_action(0).is_err());
+        assert!(!tray.action_busy());
+        assert!(tray.admit_action(1).is_ok());
+        assert!(tray.admit_action(1).is_err());
+        assert!(tray.action_busy());
+    }
 
     #[test]
     fn tray_refresh_releases_a_timed_out_change_without_a_webview_poll() {
@@ -1507,9 +1688,12 @@ mod power_tests {
         let expected = selected_source(&shown);
         for action in [
             Action::Power,
+            Action::Fullscreen(true),
+            Action::Fullscreen(false),
             Action::Format("window".into()),
             Action::Format("system".into()),
             Action::Shape("convex".into()),
+            Action::Framing("fit43".into()),
             Action::Preset("VHS Tape".into()),
         ] {
             assert!(check_source_intent(&action, expected, &shown).is_ok());
@@ -1520,9 +1704,26 @@ mod power_tests {
             assert!(check_source_intent(&action, "", &shown).is_err());
         }
         assert!(check_source_intent(&Action::Power, "", &[]).is_err());
+        assert!(check_source_intent(&Action::Fullscreen(true), "", &[]).is_err());
+        assert!(check_source_intent(&Action::Fullscreen(false), "", &[]).is_err());
         assert!(check_source_intent(&Action::Format("window".into()), "", &[]).is_err());
         assert!(check_source_intent(&Action::Format("system".into()), "", &[]).is_err());
         assert!(check_source_intent(&Action::Preset("VHS Tape".into()), "", &[]).is_ok());
+    }
+
+    #[test]
+    fn delayed_restore_cannot_resize_a_different_window() {
+        let other = Entry {
+            id: Action::Source("window:0x12:22:33".into()).id(),
+            label: "Game".into(),
+            enabled: true,
+            checked: Some(true),
+        };
+        let restore = Action::Format("off".into());
+        let shown = Action::Source("window:0x11:22:33".into()).id();
+        assert!(check_source_intent(&restore, &shown, std::slice::from_ref(&other)).is_err());
+        assert!(check_source_intent(&restore, "", std::slice::from_ref(&other)).is_err());
+        assert!(check_source_intent(&restore, &other.id, std::slice::from_ref(&other)).is_ok());
     }
 
     #[test]

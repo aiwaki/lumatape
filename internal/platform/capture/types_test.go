@@ -27,3 +27,14 @@ func TestNativeTelemetryV1ABI(t *testing.T) {
 		t.Fatal("capture telemetry no longer matches optional native v1 export")
 	}
 }
+
+func TestColorChangeNeverReturnsPreviousTexture(t *testing.T) {
+	stale := Frame{Texture: 37, Serial: 13}
+	for _, status := range []int32{0, 1, 2, 0, 1, 2, 3} {
+		frame, owned, err := acquiredFrame(status, stale)
+		if owned != (status == 1) || (owned && frame != stale) || (!owned && frame != (Frame{})) ||
+			(err == ErrColorChanged) != (status == 2) || (err != nil) != (status >= 2) {
+			t.Fatalf("status %d returned %+v, owned=%v, error=%v", status, frame, owned, err)
+		}
+	}
+}

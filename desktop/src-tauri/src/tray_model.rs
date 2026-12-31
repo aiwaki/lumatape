@@ -21,10 +21,13 @@ pub struct Group {
 pub struct MenuModel {
     pub emergency_sequence: u64,
     pub status: String,
+    pub testcard_label: String,
     /// Dispatch uses semantic state, never translated text. The controller
     /// additionally treats a pending operation or absent model as an Off intent.
     pub wants_off: bool,
     pub power: Entry,
+    pub fullscreen: Option<Entry>,
+    pub automatic: Entry,
     pub sources: Vec<Entry>,
     pub effects: Vec<Entry>,
     pub settings: Vec<Group>,
@@ -33,13 +36,16 @@ pub struct MenuModel {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Power,
+    Follow,
     Off,
     Source(String),
     Monitor(u32),
     Preset(String),
     Shader(String),
     Shape(String),
+    Fullscreen(bool),
     Format(String),
+    Framing(String),
     InputMode(String),
     Scale(String),
     Dar(String),
@@ -97,13 +103,17 @@ impl Action {
     pub fn id(&self) -> String {
         let suffix = match self {
             Self::Power => "power".into(),
+            Self::Follow => "follow".into(),
             Self::Off => "off".into(),
             Self::Source(key) => format!("source:{}", hex(key)),
             Self::Monitor(index) => format!("monitor:{index}"),
             Self::Preset(name) => format!("preset:{}", hex(name)),
             Self::Shader(id) => format!("shader:{id}"),
             Self::Shape(v) => format!("shape:{v}"),
+            Self::Fullscreen(true) => "fullscreen:on".into(),
+            Self::Fullscreen(false) => "fullscreen:off".into(),
             Self::Format(v) => format!("format:{v}"),
+            Self::Framing(v) => format!("framing:{v}"),
             Self::InputMode(v) => format!("input:{v}"),
             Self::Scale(v) => format!("scale:{v}"),
             Self::Dar(v) => format!("dar:{v}"),
@@ -117,6 +127,9 @@ pub fn parse_action(id: &str) -> Option<Action> {
     let value = id.strip_prefix("model:")?;
     if value == "power" {
         return Some(Action::Power);
+    }
+    if value == "follow" {
+        return Some(Action::Follow);
     }
     if value == "off" {
         return Some(Action::Off);
@@ -134,9 +147,11 @@ pub fn parse_action(id: &str) -> Option<Action> {
         "preset" => Action::Preset(unhex(value)?),
         "shader" if hash_id(value) => Action::Shader(value.into()),
         "shape" if one_of(value, &["flat", "rounded", "convex"]) => Action::Shape(value.into()),
+        "fullscreen" if one_of(value, &["on", "off"]) => Action::Fullscreen(value == "on"),
         "format" if one_of(value, &["off", "mask", "window", "system"]) => {
             Action::Format(value.into())
         }
+        "framing" if one_of(value, &["native", "fit43", "crop43"]) => Action::Framing(value.into()),
         "input" if one_of(value, &["mouse-exact", "keyboard-gamepad"]) => {
             Action::InputMode(value.into())
         }
@@ -145,7 +160,13 @@ pub fn parse_action(id: &str) -> Option<Action> {
         "backend"
             if one_of(
                 value,
-                &["full-auto", "full-gpu", "full-compatibility", "overlay"],
+                &[
+                    "full-direct",
+                    "full-auto",
+                    "full-gpu",
+                    "full-compatibility",
+                    "overlay",
+                ],
             ) =>
         {
             Action::Backend(value.into())
@@ -221,7 +242,17 @@ fn validate_config(c: &Value) -> Result<(), String> {
     }
     enumeration(c, "/mode", &["full", "overlay"])?;
     boolean(c, "/enabled")?;
-    enumeration(c, "/capture/transfer", &["auto", "gpu", "compatibility"])?;
+    if c.get("auto_window").is_some() {
+        boolean(c, "/auto_window")?;
+    }
+    enumeration(
+        c,
+        "/capture/transfer",
+        &["direct", "auto", "gpu", "compatibility"],
+    )?;
+    if c["capture"].get("allow_window_capture").is_some() {
+        boolean(c, "/capture/allow_window_capture")?;
+    }
     enumeration(c, "/target/kind", &["window", "monitor"])?;
     if c["target"]["monitor"]
         .as_u64()
@@ -233,7 +264,9 @@ fn validate_config(c: &Value) -> Result<(), String> {
     let title = string(c, "/target/window_title")?;
     if title.len() > 4096
         || title.contains('\0')
-        || (c["target"]["kind"] == "window" && title.trim().is_empty())
+        || (c["target"]["kind"] == "window"
+            && title.trim().is_empty()
+            && (c["enabled"] == true || c["aspect"]["enabled"] == true))
     {
         return Err(bad("target.window_title"));
     }
@@ -300,6 +333,11 @@ pub fn distortion_hint() -> &'static str {
 
 fn combinations(c: &Value) -> Result<(), String> {
     let full = c["mode"] == "full";
+    if c["capture"]["transfer"] == "direct"
+        && (!full || c["capture"]["allow_window_capture"] != false)
+    {
+        return Err(bad("capture.allow_window_capture"));
+    }
     let window = c["target"]["kind"] == "window";
     let exact = c["input_mode"] == "mouse-exact";
     if !c["shader"]["id"].as_str().unwrap_or_default().is_empty() && !full {
@@ -341,6 +379,10 @@ struct Snapshot<'a> {
     should_stop: bool,
     recovery: bool,
     confirmation: bool,
+    fullscreen_supported: bool,
+    fullscreen_owned: bool,
+    fullscreen_active: bool,
+    live_window: bool,
 }
 impl<'a> Snapshot<'a> {
     fn read(raw: &'a Value, available: &[Value]) -> Result<Self, String> {
@@ -374,12 +416,31 @@ impl<'a> Snapshot<'a> {
         enumeration(
             raw,
             "/runtime/backend",
-            &["", "lightweight", "full-gpu", "full-compatibility"],
+            &[
+                "",
+                "lightweight",
+                "full-gpu",
+                "full-compatibility",
+                "d3d9",
+                "d3d9-fullscreen",
+                "d3d11",
+                "d3d11-fullscreen",
+                "d3d12",
+                "d3d12-fullscreen",
+                "vulkan",
+                "opengl",
+            ],
         )?;
         let runtime_on = boolean(raw, "/runtime/enabled")?;
         boolean(raw, "/runtime/effect_active")?;
         boolean(raw, "/runtime/surface_visible")?;
         let format = boolean(raw, "/runtime/format_active")?;
+        // An older engine has neither field. Never send it an unrecognised
+        // geometry request, or infer ownership just from the window size.
+        let fullscreen_supported = raw["runtime"].get("fullscreen_owned").is_some()
+            || raw["runtime"].get("fullscreen_active").is_some();
+        let fullscreen_owned = fullscreen_supported && boolean(raw, "/runtime/fullscreen_owned")?;
+        let fullscreen_active = fullscreen_supported && boolean(raw, "/runtime/fullscreen_active")?;
         let recovery = boolean(raw, "/runtime/recovery_pending")? || phase == "recovery-error";
         let unsaved = boolean(raw, "/runtime/unsaved")?;
         for path in ["/runtime/gpu/state", "/runtime/compatibility/state"] {
@@ -403,15 +464,19 @@ impl<'a> Snapshot<'a> {
         // its Restore button and allow Power to start the filter on that same
         // window. Without a live match, keep emergency restoration reachable.
         let aspect = config["aspect"]["enabled"] == true;
+        let live_window = config["target"]["kind"] == "window"
+            && !matches!(phase, "waiting-source" | "source-closed")
+            && selected.is_some_and(|key| window_by_key(available, &key).is_some());
         let can_keep_format = aspect
             && format
             && changes_os_geometry(config)
-            && config["target"]["kind"] == "window"
-            && !matches!(phase, "waiting-source" | "source-closed" | "paused-stale")
-            && selected.is_some_and(|key| window_by_key(available, &key).is_some());
-        let should_stop = config["enabled"] == true
+            && live_window
+            && phase != "paused-stale";
+        let should_stop = (config["auto_window"] == true && phase == "waiting-source")
+            || config["enabled"] == true
             || runtime_on
             || (aspect || format) && !can_keep_format
+            || fullscreen_owned && !live_window
             || phase == "error"
             || recovery
             || unsaved
@@ -422,6 +487,10 @@ impl<'a> Snapshot<'a> {
             should_stop,
             recovery,
             confirmation,
+            fullscreen_supported,
+            fullscreen_owned,
+            fullscreen_active,
+            live_window,
         })
     }
 }
@@ -436,7 +505,7 @@ fn window_by_key<'a>(windows: &'a [Value], key: &str) -> Option<&'a Value> {
         .iter()
         .find(|w| source_key(w).is_ok_and(|candidate| candidate == key))
 }
-fn source_key(source: &Value) -> Result<String, String> {
+pub(crate) fn source_key(source: &Value) -> Result<String, String> {
     let hwnd = string(source, "/hwnd")?;
     let handle = hwnd
         .strip_prefix("0x")
@@ -527,8 +596,8 @@ fn backend_check(c: &Value, snapshot: &Value) -> Result<(), String> {
     let cpu = snapshot["runtime"]["compatibility"]["state"] == "unavailable";
     match c["capture"]["transfer"].as_str() {
         Some("gpu") if gpu => Err(text(
-            "Обработка через GPU недоступна. Выберите «Автоматически» или режим совместимости CPU.",
-            "GPU processing is unavailable. Choose Automatic or CPU compatibility mode.",
+            "Захват через GPU недоступен. Выберите «Захват окна Windows» или «Захват окна · CPU».",
+            "GPU capture is unavailable. Choose Windows capture or Window capture · CPU.",
         )
         .into()),
         Some("compatibility") if cpu => Err(text(
@@ -537,19 +606,82 @@ fn backend_check(c: &Value, snapshot: &Value) -> Result<(), String> {
         )
         .into()),
         Some("auto") if gpu && cpu => Err(text(
-            "Полная обработка недоступна. Выберите лёгкий режим.",
-            "Full image processing is unavailable. Choose Lightweight.",
+            "Захват окна недоступен. Выберите «В игре» или лёгкий режим.",
+            "Window capture is unavailable. Choose In-game or Lightweight.",
         )
         .into()),
         _ => Ok(()),
     }
 }
-fn full_effect(c: &mut Value) {
-    c["effects"]["intensity"] = json!(1);
-    if c["mode"] == "overlay" && c["target"]["kind"] == "window" {
-        c["mode"] = json!("full");
-        c["capture"]["transfer"] = json!("auto");
+pub fn window_capture(c: &Value) -> bool {
+    c["mode"] == "full"
+        && c["capture"]["allow_window_capture"] == true
+        && matches!(
+            c["capture"]["transfer"].as_str(),
+            Some("auto" | "gpu" | "compatibility")
+        )
+}
+
+pub fn capture_hint() -> &'static str {
+    text(
+        "На вкладке «Производительность» выберите «Захват окна Windows».",
+        "Choose Windows capture on the Performance tab.",
+    )
+}
+
+fn direct_ready(c: &Value) -> Result<(), String> {
+    if c["aspect"]["enabled"] == true {
+        return Err(text(
+            "Сначала восстановите размер окна или разрешение Windows.",
+            "Restore the window size or Windows resolution first.",
+        )
+        .into());
     }
+    let dar = c["aspect"]["source_dar"].as_f64();
+    if dar != Some(0.) && dar != Some(4. / 3.) {
+        return Err(text(
+            "Для режима «В игре» выберите исходные пропорции или 4:3.",
+            "Choose the original aspect ratio or 4:3 for In-game mode.",
+        )
+        .into());
+    }
+    let screen = &c["screen"];
+    if screen["shape"] != "flat"
+        && (screen["corner_radius"].as_f64() != Some(0.04)
+            || screen["glass"].as_f64() != Some(0.15)
+            || screen["shape"] == "convex" && screen["curvature"].as_f64() != Some(0.18))
+    {
+        return Err(text(
+            "Выберите форму экрана заново, чтобы вернуть стандартные настройки для режима «В игре».",
+            "Select the screen shape again to restore the In-game defaults.",
+        )
+        .into());
+    }
+    if c["preset"] == "Custom" || c["shader"]["id"] != "" {
+        return Err(text(
+            "Для режима «В игре» выберите встроенный эффект.",
+            "Choose a built-in effect for In-game mode.",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub fn check_vulkan(c: &Value) -> Result<(), String> {
+    if c["mode"] != "full"
+        || c["capture"]["transfer"] != "direct"
+        || c["capture"]["allow_window_capture"] != false
+        || c["auto_window"] != true
+    {
+        return Err(text(
+            "Для запуска через Vulkan выберите «В игре» на вкладке «Производительность» и включите автоматический выбор окна.",
+            "To launch with Vulkan, select In-game on the Performance tab and enable automatic window selection.",
+        ).into());
+    }
+    // The launcher reads a fresh engine snapshot without going through build().
+    validate_config(c)?;
+    combinations(c)?;
+    direct_ready(c)
 }
 
 /// Call with a fresh snapshot only after checking its sequence against the
@@ -564,7 +696,7 @@ pub fn plan(
     if *action == Action::Off {
         return Ok(Mutation {
             kind: "emergency",
-            payload: Value::Null,
+            payload: json!({"session_only":true}),
         });
     }
     if parse_action(&action.id()).as_ref() != Some(action) {
@@ -583,10 +715,48 @@ pub fn plan(
         .into());
     }
     let mut config = state.config.clone();
+    let direct = config["capture"]["transfer"] == "direct";
+    if matches!(action, Action::Shader(_)) && !window_capture(&config)
+        || direct
+            && match action {
+                Action::Preset(name) => name == "Custom",
+                Action::Format(method) => method != "off",
+                _ => false,
+            }
+    {
+        return Err(capture_hint().into());
+    }
+    if *action == Action::Power {
+        if direct {
+            direct_ready(&config)?;
+        } else if config["mode"] == "full" && !window_capture(&config) {
+            // resume_auto returns before the normal apply preflight below.
+            return Err(capture_hint().into());
+        }
+    }
     let mut source = snapshot.get("source").filter(|s| !s.is_null()).cloned();
     match action {
         Action::Off => unreachable!(),
+        Action::Follow => {
+            if state.fullscreen_owned
+                || config["aspect"]["enabled"] == true
+                || (config["target"]["kind"] == "monitor" && config["enabled"] == true)
+            {
+                return Err(text(
+                    "Сначала восстановите окно или выключите эффект.",
+                    "Restore the window or turn the effect off first.",
+                )
+                .into());
+            }
+            config["auto_window"] = json!(true);
+        }
         Action::Power => {
+            if config["auto_window"] == true && !state.live_window && config["enabled"] == false {
+                return Ok(Mutation {
+                    kind: "resume_auto",
+                    payload: json!({"expected_emergency_sequence":state.sequence}),
+                });
+            }
             if config["target"]["kind"] != "window" {
                 return Err(text(
                     "Выберите окно игры. Захват всего монитора не поддерживается.",
@@ -598,6 +768,7 @@ pub fn plan(
             config["effects"]["intensity"] = json!(1);
         }
         Action::Source(key) => {
+            config["auto_window"] = json!(false);
             let chosen = window_by_key(available, key)
                 .ok_or(text(
                     "Окно закрыто или изменилось. Подождите немного, снова откройте меню «Игра» и выберите окно.",
@@ -614,6 +785,7 @@ pub fn plan(
             source = Some(chosen.clone());
         }
         Action::Monitor(index) => {
+            config["auto_window"] = json!(false);
             let monitor = array(sources, "/monitors")?
                 .iter()
                 .any(|m| m["index"].as_u64() == Some((*index).into()));
@@ -635,13 +807,16 @@ pub fn plan(
                     "Этот встроенный эффект недоступен.",
                     "This built-in effect is unavailable.",
                 ))?;
-            if name != "Custom" {
+            if direct {
+                // In-game hosts expose the built-in preset as a unit.
+                config["effects"] = preset["effects"].clone();
+            } else if name != "Custom" {
                 config["effects"]["crt"] = preset["effects"]["crt"].clone();
                 config["effects"]["vhs"] = preset["effects"]["vhs"].clone();
             }
             config["preset"] = json!(name);
             config["shader"] = json!({"id":"","params":[0,0,0,0,0,0,0,0]});
-            full_effect(&mut config);
+            config["effects"]["intensity"] = json!(1);
         }
         Action::Shader(id) => {
             if config["target"]["kind"] != "window" {
@@ -673,10 +848,79 @@ pub fn plan(
                 }
                 config["shader"] = json!({"id":id,"params":params});
             }
-            full_effect(&mut config);
+            config["effects"]["intensity"] = json!(1);
         }
-        Action::Shape(shape) => config["screen"]["shape"] = json!(shape),
+        Action::Shape(shape) => {
+            if !direct && shape == "convex" && config["auto_window"] == true {
+                if !state.live_window {
+                    return Err(text(
+                        "Сначала выберите одно окно для выпуклого экрана.",
+                        "Choose one window for the convex screen first.",
+                    )
+                    .into());
+                }
+                config["auto_window"] = json!(false);
+            }
+            if direct && matches!(shape.as_str(), "rounded" | "convex") {
+                config["screen"]["corner_radius"] = json!(0.04);
+                config["screen"]["glass"] = json!(0.15);
+                if shape == "convex" {
+                    config["screen"]["curvature"] = json!(0.18);
+                }
+            }
+            config["screen"]["shape"] = json!(shape);
+        }
+        Action::Fullscreen(enable) => {
+            if !state.fullscreen_supported || !state.live_window {
+                return Err(
+                    text("Сначала выберите окно игры.", "Select a game window first.").into(),
+                );
+            }
+            if *enable
+                && (config["aspect"]["enabled"] == true
+                    || snapshot["runtime"]["format_active"] == true)
+            {
+                return Err(text(
+                    "Сначала восстановите исходный формат окна.",
+                    "Restore the original aspect ratio first.",
+                )
+                .into());
+            }
+            // A second click must never undo a newer change. Only restore
+            // frames that the engine itself removed from this source.
+            if *enable == state.fullscreen_owned || (*enable && state.fullscreen_active) {
+                return Err(text(
+                    "Режим окна изменился. Проверьте его и повторите команду.",
+                    "The window mode changed. Check it and try again.",
+                )
+                .into());
+            }
+            let key = source_key(&snapshot["source"])?;
+            let live = window_by_key(available, &key).ok_or_else(|| bad("source"))?;
+            // The engine requires a process timestamp and matching source ID
+            // before it changes a window's frame. Mirror that precondition.
+            if live["process_created"] == "" || live["id"] != key {
+                return Err(text(
+                    "Не удалось проверить окно игры. Обновите список окон.",
+                    "Could not verify the game window. Refresh the window list.",
+                )
+                .into());
+            }
+            return Ok(Mutation {
+                kind: "apply",
+                payload: json!({"config":state.config, "expected_config":state.config,
+                    "source":live, "expected_emergency_sequence":state.sequence,
+                    "fullscreen_window":enable}),
+            });
+        }
         Action::Format(method) => {
+            if state.fullscreen_owned {
+                return Err(text(
+                    "Сначала верните окно из полноэкранного режима.",
+                    "Restore the window before changing the aspect ratio.",
+                )
+                .into());
+            }
             if method == "system" && config["target"]["kind"] != "window" {
                 return Err(
                     text("Сначала выберите окно игры.", "Select a game window first.").into(),
@@ -686,6 +930,26 @@ pub fn plan(
             if method != "off" {
                 config["aspect"]["method"] = json!(method);
             }
+        }
+        Action::Framing(frame) => {
+            // An in-game frame transform never changes the window or display.
+            // Reject stale commands after switching to Windows capture.
+            if !direct {
+                return Err(text(
+                    "Для этой настройки выберите режим «В игре».",
+                    "Select In-game mode for this setting.",
+                )
+                .into());
+            }
+            if frame != "native" {
+                config["input_mode"] = json!("keyboard-gamepad");
+            }
+            config["aspect"]["source_dar"] = if frame == "native" {
+                json!(0)
+            } else {
+                json!(4. / 3.)
+            };
+            config["aspect"]["scale"] = json!(if frame == "crop43" { "crop" } else { "fit" });
         }
         Action::InputMode(mode) => config["input_mode"] = json!(mode),
         Action::Scale(scale) => config["aspect"]["scale"] = json!(scale),
@@ -702,7 +966,13 @@ pub fn plan(
             } else {
                 "full"
             });
+            // This is the only command that can consent to Windows capture.
+            config["capture"]["allow_window_capture"] = json!(matches!(
+                backend.as_str(),
+                "full-auto" | "full-gpu" | "full-compatibility"
+            ));
             config["capture"]["transfer"] = json!(match backend.as_str() {
+                "full-direct" => "direct",
                 "full-auto" => "auto",
                 "full-compatibility" => "compatibility",
                 _ => "gpu",
@@ -720,8 +990,30 @@ pub fn plan(
         && config["mode"] == "overlay"
         && config["target"]["kind"] == "window"
         && config["capture"]["transfer"] == "auto"
+        && config["capture"]["allow_window_capture"] == true
     {
         config["mode"] = json!("full");
+    }
+    if config["capture"]["transfer"] == "direct"
+        && (config["enabled"] == true || config["aspect"]["enabled"] == true)
+    {
+        direct_ready(&config)?;
+    }
+    if config["mode"] == "full"
+        && config["capture"]["transfer"] != "direct"
+        && !window_capture(&config)
+    {
+        return Err(capture_hint().into());
+    }
+    if window_capture(&config)
+        && config["auto_window"] == true
+        && config["screen"]["shape"] == "convex"
+    {
+        return Err(text(
+            "Для захвата с выпуклым CRT сначала выберите одно окно игры.",
+            "Choose one game window before using Windows capture with Curved CRT.",
+        )
+        .into());
     }
     validate_config(&config)?;
     combinations(&config)?;
@@ -933,10 +1225,11 @@ pub fn build(snapshot: &Value, sources: &Value, shaders: &Value) -> Result<MenuM
             checked: Some(true),
         });
     }
-    // The initial idle monitor target only stages the Automatic preference.
-    // Once a game is selected Power starts Full. An explicit Lightweight
-    // selection always clears "auto" in plan().
-    let backend = if c["mode"] == "full" || c["capture"]["transfer"] == "auto" {
+    // A legacy overlay+auto profile is staged Windows capture only when
+    // the desktop user explicitly opted in. New profiles use full+direct.
+    let backend = if c["mode"] == "full"
+        || (c["capture"]["transfer"] == "auto" && c["capture"]["allow_window_capture"] == true)
+    {
         format!("full-{}", c["capture"]["transfer"].as_str().unwrap())
     } else {
         "overlay".into()
@@ -1043,9 +1336,17 @@ pub fn build(snapshot: &Value, sources: &Value, shaders: &Value) -> Result<MenuM
             },
         );
     }
+    let direct = c["capture"]["transfer"] == "direct";
     let mut distortion_entries = choices(
         &[
-            ("mouse-exact", text("Точные клики", "Accurate clicks")),
+            (
+                "mouse-exact",
+                if direct {
+                    text("Без обрезки и растяжения", "No cropping or stretching")
+                } else {
+                    text("Точные клики", "Accurate clicks")
+                },
+            ),
             (
                 "keyboard-gamepad",
                 text(
@@ -1070,16 +1371,22 @@ pub fn build(snapshot: &Value, sources: &Value, shaders: &Value) -> Result<MenuM
         },
         Entry {
             id: "model:distortion-help-clicks".into(),
-            label: text(
-                "При произвольных искажениях клики могут смещаться",
-                "Arbitrary distortion may misalign clicks",
-            )
-            .into(),
+            label: if direct {
+                text(
+                    "При выпуклости или смене пропорций системный курсор может не совпадать с кнопками",
+                    "Curvature or aspect changes can move buttons away from the system cursor",
+                )
+            } else {
+                text(
+                    "При произвольных искажениях клики могут смещаться",
+                    "Arbitrary distortion may misalign clicks",
+                )
+            }.into(),
             enabled: false,
             checked: None,
         },
     ]);
-    let settings = vec![
+    let mut settings = vec![
         group(
             text("Форма экрана", "Screen shape"),
             choices(
@@ -1117,11 +1424,15 @@ pub fn build(snapshot: &Value, sources: &Value, shaders: &Value) -> Result<MenuM
             text("Обработка", "Processing"),
             choices(
                 &[
-                    ("full-auto", text("Автоматически", "Automatic")),
-                    ("full-gpu", text("Только GPU", "GPU only")),
+                    ("full-direct", text("В игре", "In-game")),
+                    ("full-auto", text("Захват окна Windows", "Windows capture")),
+                    (
+                        "full-gpu",
+                        text("Захват окна · GPU", "Window capture · GPU"),
+                    ),
                     (
                         "full-compatibility",
-                        text("Режим совместимости CPU", "CPU compatibility mode"),
+                        text("Захват окна · CPU", "Window capture · CPU"),
                     ),
                     (
                         "overlay",
@@ -1137,6 +1448,26 @@ pub fn build(snapshot: &Value, sources: &Value, shaders: &Value) -> Result<MenuM
         ),
         group(text("Горячие клавиши", "Hotkeys"), hotkeys),
     ];
+    if direct {
+        let current = match c["aspect"]["scale"].as_str() {
+            Some("fit") if dar == 0. => "native",
+            Some("fit") if dar == 4. / 3. => "fit43",
+            Some("crop") if dar == 4. / 3. => "crop43",
+            _ => "custom",
+        };
+        settings.push(group(
+            text("Кадр", "Framing"),
+            choices(
+                &[
+                    ("native", text("Исходный", "Original")),
+                    ("fit43", text("Вписать 4:3", "Fit 4:3")),
+                    ("crop43", text("4:3 с обрезкой", "Crop 4:3")),
+                ],
+                Action::Framing,
+                current,
+            ),
+        ));
+    }
     let phase = snapshot["runtime"]["phase"].as_str().unwrap();
     let status = match phase {
         "active"
@@ -1144,8 +1475,25 @@ pub fn build(snapshot: &Value, sources: &Value, shaders: &Value) -> Result<MenuM
                 && snapshot["runtime"]["surface_visible"] == true =>
         {
             match snapshot["runtime"]["backend"].as_str().unwrap() {
-                "full-gpu" => text("Работает · Full GPU", "Active · Full GPU"),
-                "full-compatibility" => text("Работает · Full CPU", "Active · Full CPU"),
+                "d3d9" => text("Работает · Direct3D 9", "Active · Direct3D 9"),
+                "d3d9-fullscreen" => text(
+                    "Работает · D3D9, полноэкранный режим",
+                    "Active · D3D9 fullscreen",
+                ),
+                "d3d11" => text("Работает · Direct3D 11", "Active · Direct3D 11"),
+                "d3d12" => text("Работает · Direct3D 12", "Active · Direct3D 12"),
+                "d3d12-fullscreen" => text(
+                    "Работает · D3D12, полноэкранный режим",
+                    "Active · D3D12 fullscreen",
+                ),
+                "vulkan" => text("Работает · Vulkan", "Active · Vulkan"),
+                "opengl" => text("Работает · OpenGL", "Active · OpenGL"),
+                "d3d11-fullscreen" => text(
+                    "Работает · D3D11, полноэкранный режим",
+                    "Active · D3D11 fullscreen",
+                ),
+                "full-gpu" => text("Захват окна · GPU", "Window capture · GPU"),
+                "full-compatibility" => text("Захват окна · CPU", "Window capture · CPU"),
                 "lightweight" => text("Работает · лёгкий режим", "Active · Lightweight"),
                 _ => text("Ожидает изображения", "Waiting for image"),
             }
@@ -1160,6 +1508,12 @@ pub fn build(snapshot: &Value, sources: &Value, shaders: &Value) -> Result<MenuM
         "ready" => text("Готов", "Ready"),
         "paused-settings" => text("Пауза · вернитесь в игру", "Paused · return to the game"),
         "paused-stale" => text("Захват приостановлен", "Capture paused"),
+        "waiting-source" if c["capture"]["transfer"] == "direct" => {
+            text("Ждём совместимую игру", "Waiting for a compatible game")
+        }
+        "waiting-source" if c["auto_window"] == true => {
+            text("Жду активное окно", "Waiting for an active window")
+        }
         "waiting-source" => text("Ожидает окно игры", "Waiting for game window"),
         "paused-focus" => text("Вернитесь в игру", "Return to the game"),
         "paused-moving" => text("Пауза при движении", "Paused while moving"),
@@ -1191,15 +1545,44 @@ pub fn build(snapshot: &Value, sources: &Value, shaders: &Value) -> Result<MenuM
     Ok(MenuModel {
         emergency_sequence: state.sequence,
         status,
+        testcard_label: if direct {
+            text("Тестовая сцена · без эффекта", "Test scene · no effect")
+        } else {
+            text("Тестовая сцена", "Test scene")
+        }
+        .into(),
         wants_off: state.should_stop,
+        fullscreen: state.fullscreen_supported.then(|| {
+            make(
+                Action::Fullscreen(!state.fullscreen_owned),
+                if state.fullscreen_owned {
+                    text("Вернуть окно", "Restore window")
+                } else {
+                    text("На весь экран", "Go fullscreen")
+                },
+                Some(state.fullscreen_active),
+            )
+        }),
         power: make(
             Action::Power,
-            if state.should_stop {
+            if phase == "waiting-source"
+                && c["auto_window"] == true
+                && !state.fullscreen_owned
+                && !state.recovery
+                && !state.confirmation
+            {
+                text("Пауза", "Pause")
+            } else if state.should_stop {
                 text("Выключить", "Turn off")
             } else {
                 text("Включить", "Turn on")
             },
             None,
+        ),
+        automatic: make(
+            Action::Follow,
+            text("Активное окно", "Active window"),
+            Some(c["auto_window"] == true),
         ),
         sources: source_entries,
         effects,
@@ -1214,7 +1597,7 @@ mod tests {
     fn fixture() -> (Value, Value, Value) {
         let source = json!({"id":"window:0x1234:7:99","hwnd":"0x1234","pid":7,"process_created":"99","title":"Game"});
         let effects = json!({"intensity":0.3,"noise_seed":17,"freeze_noise":true,"crt":{"scanlines":0.12,"mask":0.04,"bloom":0.06,"softness":0.08,"vignette":0.10,"curvature":0.0},"vhs":{"chroma_bleed":0.0,"noise":0.0,"jitter":0.0,"tracking":0.0}});
-        let config = json!({"version":1,"mode":"overlay","enabled":false,"capture":{"transfer":"gpu"},"target":{"kind":"window","monitor":0,"window_title":"Game"},"preset":"Subtle CRT","shader":{"id":"","params":[0,0,0,0,0,0,0,0]},"effects":effects,"screen":{"shape":"rounded","corner_radius":0.077,"curvature":0.18,"glass":0.21},"aspect":{"enabled":false,"method":"mask","scale":"fit","source_dar":0},"input_mode":"mouse-exact","hotkeys":{"toggle":"Ctrl+F8","emergency":"Ctrl+F10"}});
+        let config = json!({"version":1,"mode":"overlay","enabled":false,"capture":{"transfer":"gpu","allow_window_capture":false},"target":{"kind":"window","monitor":0,"window_title":"Game"},"preset":"Subtle CRT","shader":{"id":"","params":[0,0,0,0,0,0,0,0]},"effects":effects,"screen":{"shape":"rounded","corner_radius":0.077,"curvature":0.18,"glass":0.21},"aspect":{"enabled":false,"method":"mask","scale":"fit","source_dar":0},"input_mode":"mouse-exact","hotkeys":{"toggle":"Ctrl+F8","emergency":"Ctrl+F10"}});
         let mut tape = effects.clone();
         tape["vhs"]["noise"] = json!(0.62);
         let snapshot = json!({"config":config,"source":source,"emergency_sequence":12,"confirmation_deadline":null,"presets":[{"name":"Subtle CRT","effects":effects},{"name":"VHS Tape","effects":tape},{"name":"Custom","effects":effects}],"runtime":{"phase":"disabled","backend":"","enabled":false,"effect_active":false,"surface_visible":false,"format_active":false,"recovery_pending":false,"unsaved":false,"gpu":{"state":"unavailable"},"compatibility":{"state":"unknown"}}});
@@ -1224,6 +1607,361 @@ mod tests {
     fn pack(id: char, name: &str, coordinates: &str) -> Value {
         json!({"id":id.to_string().repeat(64),"version":1,"name":name,"coordinates":coordinates,"parameters":[{"default":0.65}]})
     }
+    fn direct_fixture() -> (Value, Value, Value) {
+        let (mut s, sources, shaders) = fixture();
+        s["config"]["mode"] = json!("full");
+        s["config"]["auto_window"] = json!(true);
+        s["config"]["capture"] = json!({"transfer":"direct","allow_window_capture":false});
+        s["config"]["screen"]["shape"] = json!("flat");
+        s["config"]["effects"]["intensity"] = json!(1);
+        s["config"]["effects"]["noise_seed"] = json!(1);
+        s["config"]["effects"]["freeze_noise"] = json!(false);
+        s["presets"][0]["effects"] = s["config"]["effects"].clone();
+        s["presets"][1]["effects"]["intensity"] = json!(1);
+        s["presets"][1]["effects"]["freeze_noise"] = json!(false);
+        s["presets"][1]["effects"]["noise_seed"] = json!(1);
+        (s, sources, shaders)
+    }
+
+    #[test]
+    fn only_explicit_windows_backend_choices_grant_capture_and_leaving_revokes_it() {
+        let (mut s, sources, shaders) = direct_fixture();
+        s["runtime"]["gpu"]["state"] = json!("available");
+        let model = build(&s, &sources, &shaders).unwrap();
+        let mut granted = Vec::new();
+        for entry in all_entries(&model).into_iter().chain([&model.automatic]) {
+            if !entry.enabled {
+                continue;
+            }
+            let action = parse_action(&entry.id).unwrap();
+            let m = plan(&action, &s, &sources, &shaders).unwrap();
+            let cfg = &m.payload["config"];
+            if window_capture(cfg) {
+                granted.push(entry.id.as_str());
+                assert_eq!(cfg["capture"]["allow_window_capture"], true);
+                assert!(check_vulkan(cfg).is_err());
+                let mut live = s.clone();
+                live["config"] = cfg.clone();
+                for back in ["overlay", "full-direct"] {
+                    let reset =
+                        plan(&Action::Backend(back.into()), &live, &sources, &shaders).unwrap();
+                    assert_eq!(
+                        reset.payload["config"]["capture"]["allow_window_capture"],
+                        false
+                    );
+                    assert!(!window_capture(&reset.payload["config"]));
+                }
+            } else {
+                assert_ne!(cfg["capture"]["allow_window_capture"], true, "{}", entry.id);
+            }
+        }
+        assert_eq!(
+            granted,
+            [
+                "model:backend:full-auto",
+                "model:backend:full-gpu",
+                "model:backend:full-compatibility"
+            ]
+        );
+    }
+
+    #[test]
+    fn waiting_direct_is_cancellable_and_can_change_transfer_without_a_source() {
+        let (mut s, sources, shaders) = direct_fixture();
+        s["source"] = Value::Null;
+        s["config"]["target"]["window_title"] = json!("");
+        s["runtime"]["phase"] = json!("waiting-source");
+        let model = build(&s, &sources, &shaders).unwrap();
+        assert_eq!(
+            model.status,
+            text("Ждём совместимую игру", "Waiting for a compatible game")
+        );
+        assert!(model.wants_off && model.power.enabled);
+        assert_eq!(model.power.label, text("Пауза", "Pause"));
+        let checked: Vec<_> = all_entries(&model)
+            .into_iter()
+            .filter(|e| e.id.starts_with("model:backend:") && e.checked == Some(true))
+            .collect();
+        assert_eq!(checked.len(), 1);
+        assert_eq!(checked[0].id, "model:backend:full-direct");
+        assert_eq!(checked[0].label, text("В игре", "In-game"));
+        assert_eq!(
+            plan(&Action::Power, &s, &sources, &shaders).unwrap().kind,
+            "emergency"
+        );
+        let capture = plan(&Action::Backend("full-auto".into()), &s, &sources, &shaders).unwrap();
+        assert!(window_capture(&capture.payload["config"]));
+        assert!(capture.payload.get("source").is_none());
+        s["runtime"]["phase"] = json!("disabled");
+        assert_eq!(
+            plan(&Action::Power, &s, &sources, &shaders).unwrap().kind,
+            "resume_auto"
+        );
+        s["config"]["capture"]["transfer"] = json!("auto");
+        assert!(plan(&Action::Power, &s, &sources, &shaders).is_err());
+        s["config"]["capture"] = json!({"transfer":"direct","allow_window_capture":true});
+        assert!(build(&s, &sources, &shaders).is_err());
+        assert_eq!(
+            plan(&Action::Off, &s, &sources, &shaders).unwrap().kind,
+            "emergency"
+        );
+    }
+
+    #[test]
+    fn direct_framing_applies_as_one_change_even_while_waiting_for_a_game() {
+        let (mut s, mut sources, shaders) = direct_fixture();
+        s["source"] = Value::Null;
+        s["config"]["target"]["window_title"] = json!("");
+        s["runtime"]["phase"] = json!("waiting-source");
+        sources["windows"] = json!([]);
+        for input in ["mouse-exact", "keyboard-gamepad"] {
+            for (frame, scale, dar) in [
+                ("native", "fit", 0.),
+                ("fit43", "fit", 4. / 3.),
+                ("crop43", "crop", 4. / 3.),
+            ] {
+                let mut live = s.clone();
+                live["config"]["input_mode"] = json!(input);
+                let action = Action::Framing(frame.into());
+                assert_eq!(parse_action(&action.id()), Some(action.clone()));
+                let next = plan(&action, &live, &sources, &shaders).unwrap();
+                assert_eq!(next.kind, "apply");
+                assert_eq!(next.payload["expected_config"], live["config"]);
+                assert_eq!(next.payload["expected_emergency_sequence"], 12);
+                for key in ["source", "reapply_window_format", "fullscreen_window"] {
+                    assert!(next.payload.get(key).is_none());
+                }
+                let c = &next.payload["config"];
+                assert!(check_vulkan(c).is_ok());
+                let wire: Value = serde_json::from_str(&c.to_string()).unwrap();
+                assert!(check_vulkan(&wire).is_ok());
+                assert_eq!(wire["aspect"], c["aspect"]);
+                assert_eq!(
+                    c["input_mode"],
+                    if frame == "native" {
+                        input
+                    } else {
+                        "keyboard-gamepad"
+                    }
+                );
+                assert_eq!(c["aspect"]["scale"], scale);
+                assert_eq!(c["aspect"]["source_dar"].as_f64(), Some(dar));
+                assert_eq!(c["aspect"]["enabled"], false);
+                for key in [
+                    "capture",
+                    "target",
+                    "auto_window",
+                    "screen",
+                    "enabled",
+                    "effects",
+                ] {
+                    assert_eq!(c[key], live["config"][key]);
+                }
+                live["config"] = c.clone();
+                let repeat = plan(&action, &live, &sources, &shaders).unwrap();
+                assert_eq!(repeat.payload["config"], *c);
+                let original =
+                    plan(&Action::Framing("native".into()), &live, &sources, &shaders).unwrap();
+                assert_eq!(original.payload["config"]["input_mode"], c["input_mode"]);
+                assert_eq!(original.payload["config"]["aspect"], s["config"]["aspect"]);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_shape_scale_and_aspect_obey_input_mode_and_never_switch_backend() {
+        let (mut s, sources, shaders) = direct_fixture();
+        for enabled in [false, true] {
+            s["config"]["enabled"] = json!(enabled);
+            for input in ["mouse-exact", "keyboard-gamepad"] {
+                s["config"]["input_mode"] = json!(input);
+                for shape in ["flat", "rounded", "convex"] {
+                    let mut live = s.clone();
+                    live["config"]["screen"]["curvature"] = json!(0.7);
+                    live["config"] = plan(&Action::Shape(shape.into()), &live, &sources, &shaders)
+                        .unwrap()
+                        .payload["config"]
+                        .clone();
+                    assert_eq!(live["config"]["screen"]["shape"], shape);
+                    assert_eq!(live["config"]["auto_window"], true);
+                    assert_eq!(live["config"]["input_mode"], input);
+                    assert!(check_vulkan(&live["config"]).is_ok());
+                    for scale in ["fit", "crop", "stretch"] {
+                        for dar in ["auto", "4:3"] {
+                            let mut candidate = live.clone();
+                            let allowed =
+                                input != "mouse-exact" || (scale == "fit" && dar == "auto");
+                            let result = [Action::Scale(scale.into()), Action::Dar(dar.into())]
+                                .into_iter()
+                                .try_for_each(|action| {
+                                    candidate["config"] =
+                                        plan(&action, &candidate, &sources, &shaders)?.payload
+                                            ["config"]
+                                            .clone();
+                                    Ok::<_, String>(())
+                                });
+                            assert_eq!(result.is_ok(), allowed, "{input} {shape} {scale} {dar}");
+                            if !allowed {
+                                continue;
+                            }
+                            let c = &candidate["config"];
+                            assert!(check_vulkan(c).is_ok());
+                            assert_eq!(c["capture"], s["config"]["capture"]);
+                            assert_eq!(c["screen"], live["config"]["screen"]);
+                            assert_eq!(c["enabled"], enabled);
+                            assert_eq!(c["input_mode"], input);
+                            let model = build(&candidate, &sources, &shaders).unwrap();
+                            let checked = all_entries(&model)
+                                .into_iter()
+                                .filter(|e| {
+                                    e.id.starts_with("model:framing:") && e.checked == Some(true)
+                                })
+                                .map(|e| e.id.as_str())
+                                .collect::<Vec<_>>();
+                            match (scale, dar) {
+                                ("fit", "auto") => assert_eq!(checked, ["model:framing:native"]),
+                                ("fit", "4:3") => assert_eq!(checked, ["model:framing:fit43"]),
+                                ("crop", "4:3") => assert_eq!(checked, ["model:framing:crop43"]),
+                                _ => assert!(checked.is_empty()),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn convex_capture_requires_pinning_a_window_and_keeps_screen_and_framing() {
+        let (mut s, sources, shaders) = direct_fixture();
+        s["runtime"]["gpu"]["state"] = json!("available");
+        for action in [
+            Action::Shape("convex".into()),
+            Action::Framing("crop43".into()),
+            Action::Follow,
+        ] {
+            s["config"] = plan(&action, &s, &sources, &shaders).unwrap().payload["config"].clone();
+        }
+        assert_eq!(s["config"]["screen"]["shape"], "convex");
+        assert_eq!(s["config"]["auto_window"], true);
+        for backend in ["full-auto", "full-gpu", "full-compatibility"] {
+            let action = Action::Backend(backend.into());
+            assert!(plan(&action, &s, &sources, &shaders).is_err());
+            let mut pinned = s.clone();
+            let choose = Action::Source(source_key(&s["source"]).unwrap());
+            pinned["config"] =
+                plan(&choose, &s, &sources, &shaders).unwrap().payload["config"].clone();
+            pinned["config"] =
+                plan(&action, &pinned, &sources, &shaders).unwrap().payload["config"].clone();
+            assert!(window_capture(&pinned["config"]));
+            for key in ["screen", "aspect", "input_mode"] {
+                assert_eq!(pinned["config"][key], s["config"][key]);
+            }
+            assert!(plan(&Action::Follow, &pinned, &sources, &shaders).is_err());
+            for frame in ["native", "fit43", "crop43"] {
+                assert!(plan(&Action::Framing(frame.into()), &pinned, &sources, &shaders).is_err());
+            }
+            let model = build(&pinned, &sources, &shaders).unwrap();
+            assert!(!all_entries(&model)
+                .iter()
+                .any(|e| e.id.starts_with("model:framing:")));
+            let back = plan(
+                &Action::Backend("full-direct".into()),
+                &pinned,
+                &sources,
+                &shaders,
+            )
+            .unwrap();
+            assert_eq!(back.payload["config"]["screen"], s["config"]["screen"]);
+            assert_eq!(back.payload["config"]["aspect"], s["config"]["aspect"]);
+            assert!(!window_capture(&back.payload["config"]));
+        }
+    }
+
+    #[test]
+    fn pause_and_test_scene_labels_follow_the_selected_mode_in_both_languages() {
+        use crate::i18n::{with_language, Language};
+        for language in [Language::Ru, Language::En] {
+            with_language(language, || {
+                let (mut s, sources, shaders) = direct_fixture();
+                s["runtime"]["phase"] = json!("waiting-source");
+                s["source"] = Value::Null;
+                for backend in ["full-direct", "full-auto", "full-compatibility", "overlay"] {
+                    s["config"] = plan(&Action::Backend(backend.into()), &s, &sources, &shaders)
+                        .unwrap()
+                        .payload["config"]
+                        .clone();
+                    let model = build(&s, &sources, &shaders).unwrap();
+                    assert!(model.wants_off && model.power.enabled);
+                    assert_eq!(model.power.label, text("Пауза", "Pause"));
+                    assert_eq!(
+                        model.testcard_label,
+                        if backend == "full-direct" {
+                            text("Тестовая сцена · без эффекта", "Test scene · no effect")
+                        } else {
+                            text("Тестовая сцена", "Test scene")
+                        }
+                    );
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn direct_never_switches_for_an_unsupported_action() {
+        let (mut s, sources, _) = direct_fixture();
+        let shaders = json!({"items":[pack('b', "Color", "preserve")]});
+        assert!(check_vulkan(&s["config"]).is_ok());
+        s["config"]["input_mode"] = json!("keyboard-gamepad");
+        for enabled in [false, true] {
+            s["config"]["enabled"] = json!(enabled);
+            for rejected in [
+                Action::Preset("Custom".into()),
+                Action::Shader("b".repeat(64)),
+                Action::Format("window".into()),
+                Action::Format("mask".into()),
+                Action::Format("system".into()),
+            ] {
+                assert_eq!(
+                    plan(&rejected, &s, &sources, &shaders).unwrap_err(),
+                    capture_hint()
+                );
+            }
+            let preset = plan(&Action::Preset("VHS Tape".into()), &s, &sources, &shaders).unwrap();
+            assert_eq!(
+                preset.payload["config"]["effects"],
+                s["presets"][1]["effects"]
+            );
+            assert_eq!(preset.payload["config"]["capture"], s["config"]["capture"]);
+            let rounded = plan(&Action::Shape("rounded".into()), &s, &sources, &shaders).unwrap();
+            assert_eq!(rounded.payload["config"]["screen"]["corner_radius"], 0.04);
+            assert_eq!(rounded.payload["config"]["screen"]["glass"], 0.15);
+        }
+        s["config"]["auto_window"] = json!(false);
+        assert!(check_vulkan(&s["config"]).is_err());
+        s["config"]["auto_window"] = json!(true);
+        s["config"]["screen"]["shape"] = json!("convex");
+        assert!(check_vulkan(&s["config"]).is_err());
+        let valid = plan(&Action::Shape("convex".into()), &s, &sources, &shaders)
+            .unwrap()
+            .payload["config"]
+            .clone();
+        assert!(check_vulkan(&valid).is_ok());
+        for (field, invalid) in [
+            ("/aspect/scale", json!("unknown")),
+            ("/aspect/source_dar", json!(1.6)),
+            ("/aspect/enabled", json!(true)),
+            ("/screen/shape", json!("unknown")),
+            ("/screen/curvature", json!(0.7)),
+            ("/screen/glass", json!(0.05)),
+            ("/screen/corner_radius", json!(0.2)),
+        ] {
+            let mut cfg = valid.clone();
+            *cfg.pointer_mut(field).unwrap() = invalid;
+            assert!(check_vulkan(&cfg).is_err(), "{field}");
+        }
+    }
+
     #[test]
     fn encoded_ids_round_trip_without_titles_becoming_commands() {
         for name in [
@@ -1247,6 +1985,8 @@ mod tests {
             "model:monitor:4294967296",
             "model:shader:abc",
             "model:format:delete",
+            "model:framing:crop",
+            "model:framing:4:3",
             "power",
             "model:power:extra",
         ] {
@@ -1258,7 +1998,34 @@ mod tests {
         );
     }
     #[test]
-    fn preset_changes_only_signal_and_promotes_legacy_window_to_auto() {
+    fn following_can_stop_resume_and_pin_the_current_window() {
+        let (mut s, windows, shaders) = fixture();
+        s["config"]["auto_window"] = json!(true);
+        let menu = build(&s, &windows, &shaders).unwrap();
+        assert_eq!(parse_action(&menu.automatic.id), Some(Action::Follow));
+        assert_eq!(menu.automatic.checked, Some(true));
+        let pin = parse_action(&menu.sources[0].id).unwrap();
+        let mutation = plan(&pin, &s, &windows, &shaders).unwrap();
+        assert_eq!(mutation.payload["config"]["auto_window"], false);
+        assert_eq!(mutation.payload["source"], s["source"]);
+        s["config"]["target"]["window_title"] = json!("");
+        s["source"] = Value::Null;
+        s["runtime"]["phase"] = json!("waiting-source");
+        let menu = build(&s, &windows, &shaders).unwrap();
+        assert!(menu.wants_off && menu.power.enabled);
+        let stop = plan(&Action::Power, &s, &windows, &shaders).unwrap();
+        assert_eq!(stop.kind, "emergency");
+        assert_eq!(stop.payload, json!({"session_only":true}));
+        s["runtime"]["phase"] = json!("disabled");
+        let menu = build(&s, &windows, &shaders).unwrap();
+        assert!(menu.power.enabled && !menu.wants_off);
+        let resume = plan(&Action::Power, &s, &windows, &shaders).unwrap();
+        assert_eq!(resume.kind, "resume_auto");
+        assert_eq!(resume.payload, json!({"expected_emergency_sequence":12}));
+    }
+
+    #[test]
+    fn preset_changes_only_signal_and_never_promotes_to_capture() {
         let (s, windows, shaders) = fixture();
         let before = s.clone();
         let m = plan(&Action::Preset("VHS Tape".into()), &s, &windows, &shaders).unwrap();
@@ -1277,8 +2044,8 @@ mod tests {
         ] {
             assert_eq!(c[key], s["config"][key], "unexpected changed {key}");
         }
-        assert_eq!(c["mode"], "full");
-        assert_eq!(c["capture"]["transfer"], "auto");
+        assert_eq!(c["mode"], "overlay");
+        assert_eq!(c["capture"], s["config"]["capture"]);
         assert_eq!(c["effects"]["intensity"], 1);
         assert_eq!(c["effects"]["noise_seed"], 17);
         assert_eq!(c["effects"]["freeze_noise"], true);
@@ -1309,10 +2076,126 @@ mod tests {
         assert!(plan(&action, &s, &windows, &shaders).is_err());
     }
     #[test]
+    fn fullscreen_uses_exact_live_window_without_overwriting_preferences() {
+        let (mut s, mut windows, shaders) = fixture();
+        let enter = Action::Fullscreen(true);
+        let restore = Action::Fullscreen(false);
+        assert!(build(&s, &windows, &shaders).unwrap().fullscreen.is_none());
+        assert!(plan(&enter, &s, &windows, &shaders).is_err());
+        s["runtime"]["fullscreen_active"] = json!(false);
+        assert!(build(&s, &windows, &shaders).is_err());
+        s["runtime"]["fullscreen_owned"] = json!(false);
+        windows["windows"][0]["title"] = json!("Next level");
+        let before = s["config"].clone();
+        let menu = build(&s, &windows, &shaders).unwrap();
+        let entry = menu.fullscreen.unwrap();
+        assert!(entry.enabled);
+        assert_eq!(parse_action(&entry.id), Some(enter.clone()));
+        assert!(plan(&restore, &s, &windows, &shaders).is_err());
+        let mut payload = plan(&enter, &s, &windows, &shaders).unwrap().payload;
+        assert_eq!(
+            payload,
+            json!({"config":before,"expected_config":before,"source":windows["windows"][0],
+            "expected_emergency_sequence":12,"fullscreen_window":true})
+        );
+        s["runtime"]["fullscreen_active"] = json!(true);
+        // A game that was already fullscreen belongs to the game.
+        assert!(
+            !build(&s, &windows, &shaders)
+                .unwrap()
+                .fullscreen
+                .unwrap()
+                .enabled
+        );
+        assert!(plan(&enter, &s, &windows, &shaders).is_err());
+        assert!(plan(&restore, &s, &windows, &shaders).is_err());
+        s["runtime"]["fullscreen_owned"] = json!(true);
+        payload["fullscreen_window"] = json!(false);
+        for active in [true, false] {
+            s["runtime"]["fullscreen_active"] = json!(active);
+            let menu = build(&s, &windows, &shaders).unwrap();
+            let entry = menu.fullscreen.unwrap();
+            assert!(entry.enabled);
+            assert_eq!(entry.checked, Some(active));
+            assert_eq!(parse_action(&entry.id), Some(restore.clone()));
+            assert!(!menu.wants_off);
+            assert!(plan(&enter, &s, &windows, &shaders).is_err());
+            assert_eq!(
+                plan(&restore, &s, &windows, &shaders).unwrap().payload,
+                payload
+            );
+            assert_eq!(
+                plan(&Action::Power, &s, &windows, &shaders)
+                    .unwrap()
+                    .payload["config"]["enabled"],
+                true
+            );
+            for format in ["window", "mask", "system"] {
+                assert!(plan(&Action::Format(format.into()), &s, &windows, &shaders).is_err());
+            }
+        }
+        assert_eq!(before, s["config"]);
+        s["config"]["enabled"] = json!(true);
+        assert_eq!(
+            plan(&Action::Power, &s, &windows, &shaders).unwrap().kind,
+            "emergency"
+        );
+        s["config"]["enabled"] = json!(false);
+        windows["windows"][0]["process_created"] = json!("101");
+        assert!(plan(&restore, &s, &windows, &shaders).is_err());
+        assert_eq!(
+            plan(&Action::Power, &s, &windows, &shaders).unwrap().kind,
+            "emergency"
+        );
+    }
+
+    #[test]
+    fn fullscreen_disables_a_window_without_verified_process_identity() {
+        for field in ["process_created", "id"] {
+            let (mut s, mut windows, shaders) = fixture();
+            s["runtime"]["fullscreen_active"] = json!(false);
+            s["runtime"]["fullscreen_owned"] = json!(false);
+            windows["windows"][0][field] = json!("");
+            s["source"] = windows["windows"][0].clone();
+            assert!(
+                plan(&Action::Fullscreen(true), &s, &windows, &shaders).is_err(),
+                "{field}"
+            );
+            assert!(
+                !build(&s, &windows, &shaders)
+                    .unwrap()
+                    .fullscreen
+                    .unwrap()
+                    .enabled
+            );
+        }
+    }
+    #[test]
+    fn fullscreen_cannot_overwrite_a_format_or_pending_change() {
+        let (mut s, windows, shaders) = fixture();
+        s["runtime"]["fullscreen_owned"] = json!(false);
+        s["runtime"]["fullscreen_active"] = json!(false);
+        for (path, value) in [
+            ("/runtime/format_active", json!(true)),
+            ("/config/aspect/enabled", json!(true)),
+            ("/runtime/recovery_pending", json!(true)),
+            ("/confirmation_deadline", json!("2026-10-11T00:00:15Z")),
+            ("/source", Value::Null),
+        ] {
+            let mut unstable = s.clone();
+            *unstable.pointer_mut(path).unwrap() = value;
+            assert!(
+                plan(&Action::Fullscreen(true), &unstable, &windows, &shaders).is_err(),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn power_preserves_confirmed_window_and_system_formats_until_explicit_off() {
         for method in ["window", "system"] {
             let (mut s, sources, shaders) = fixture();
-            s["config"]["capture"]["transfer"] = json!("auto");
+            s["config"]["capture"] = json!({"transfer":"auto","allow_window_capture":true});
             s["config"]["aspect"]["enabled"] = json!(true);
             s["config"]["aspect"]["method"] = json!(method);
             s["runtime"]["format_active"] = json!(true);
@@ -1345,7 +2228,7 @@ mod tests {
         let (mut s, sources, shaders) = fixture();
         s["source"] = Value::Null;
         s["config"]["target"] = json!({"kind":"monitor","monitor":0,"window_title":""});
-        s["config"]["capture"]["transfer"] = json!("auto");
+        s["config"]["capture"] = json!({"transfer":"auto","allow_window_capture":true});
         let menu = build(&s, &sources, &shaders).unwrap();
         let checked = menu
             .settings
@@ -1423,7 +2306,7 @@ mod tests {
         let (mut s, sources, shaders) = fixture();
         let action = Action::Shape("convex".into());
         assert!(plan(&action, &s, &sources, &shaders).is_err());
-        s["config"]["capture"]["transfer"] = json!("auto");
+        s["config"]["capture"] = json!({"transfer":"auto","allow_window_capture":true});
         let next = plan(&action, &s, &sources, &shaders).unwrap();
         assert_eq!(next.payload["config"]["mode"], "full");
         assert_eq!(next.payload["config"]["screen"]["shape"], "convex");
@@ -1456,7 +2339,7 @@ mod tests {
                 stop,
                 Mutation {
                     kind: "emergency",
-                    payload: Value::Null
+                    payload: json!({"session_only":true})
                 }
             );
         }
@@ -1487,7 +2370,7 @@ mod tests {
     fn source_is_never_replaced_by_another_same_title_window() {
         let (mut s, mut windows, shaders) = fixture();
         s["config"]["mode"] = json!("full");
-        s["config"]["capture"]["transfer"] = json!("auto");
+        s["config"]["capture"] = json!({"transfer":"auto","allow_window_capture":true});
         windows["windows"][0]["hwnd"] = json!("0x5678");
         windows["windows"][0]["process_created"] = json!("999");
         let menu = build(&s, &windows, &shaders).unwrap();
@@ -1527,6 +2410,8 @@ mod tests {
     #[test]
     fn custom_shader_names_are_disambiguated_and_reselection_preserves_values() {
         let (mut s, windows, _) = fixture();
+        s["config"]["mode"] = json!("full");
+        s["config"]["capture"] = json!({"transfer":"auto","allow_window_capture":true});
         let shaders = json!({"items":[pack('a', "Game & glow\tBad", "preserve"),pack('b', "Game & glow\tBad", "preserve")]});
         let menu = build(&s, &windows, &shaders).unwrap();
         let custom: Vec<_> = menu
@@ -1551,6 +2436,8 @@ mod tests {
     #[test]
     fn warp_never_silently_changes_input_and_cannot_switch_back_to_exact() {
         let (mut s, windows, _) = fixture();
+        s["config"]["mode"] = json!("full");
+        s["config"]["capture"] = json!({"transfer":"auto","allow_window_capture":true});
         let shaders = json!({"items":[pack('a', "Warp", "warp")]});
         let a = Action::Shader("a".repeat(64));
         assert!(plan(&a, &s, &windows, &shaders).is_err());
@@ -1592,6 +2479,7 @@ mod tests {
     fn unavailable_capture_does_not_block_hotkey_repair_or_preferences() {
         let (mut s, windows, shaders) = fixture();
         s["config"]["mode"] = json!("full");
+        s["config"]["capture"]["allow_window_capture"] = json!(true);
         s["config"]["capture"]["transfer"] = json!("gpu");
         s["source"] = Value::Null;
         let empty = json!({"windows":[],"monitors":[]});
@@ -1616,6 +2504,7 @@ mod tests {
     fn unavailable_gpu_and_closed_window_do_not_lock_backend_and_source_together() {
         let (mut s, mut sources, shaders) = fixture();
         s["config"]["mode"] = json!("full");
+        s["config"]["capture"]["allow_window_capture"] = json!(true);
         let choose_auto = Action::Backend("full-auto".into());
         // A different window reused the title. No retargeting until an
         // explicit source action, even if the old descriptor is still cached.
@@ -1831,7 +2720,7 @@ mod tests {
             assert!(plan(&action, &snapshot, &sources, &shaders).is_err());
         }
         snapshot["config"]["mode"] = json!("full");
-        snapshot["config"]["capture"]["transfer"] = json!("auto");
+        snapshot["config"]["capture"] = json!({"transfer":"auto","allow_window_capture":true});
         snapshot["config"]["input_mode"] = json!("keyboard-gamepad");
         let crop = plan(&Action::Scale("crop".into()), &snapshot, &sources, &shaders).unwrap();
         snapshot["config"] = crop.payload["config"].clone();
@@ -1847,7 +2736,7 @@ mod tests {
     fn builtin_convex_allows_mouse_without_changing_input_or_source() {
         let (mut snapshot, sources, shaders) = fixture();
         snapshot["config"]["mode"] = json!("full");
-        snapshot["config"]["capture"]["transfer"] = json!("auto");
+        snapshot["config"]["capture"] = json!({"transfer":"auto","allow_window_capture":true});
         let action = Action::Shape("convex".into());
         let model = build(&snapshot, &sources, &shaders).unwrap();
         let shape = model
@@ -1890,7 +2779,8 @@ mod tests {
             snapshot["config"]["target"]["window_title"] = json!(title);
             if scenario > 0 {
                 snapshot["config"]["mode"] = json!("full");
-                snapshot["config"]["capture"]["transfer"] = json!("auto");
+                snapshot["config"]["capture"] =
+                    json!({"transfer":"auto","allow_window_capture":true});
                 snapshot["config"]["input_mode"] = json!("keyboard-gamepad");
                 snapshot["config"]["aspect"]["enabled"] = json!(true);
                 snapshot["config"]["aspect"]["source_dar"] = json!(1.25);
@@ -2027,7 +2917,7 @@ mod tests {
                 let power = parse_action(&menu.power.id).unwrap();
                 let mutation = plan(&power, &snapshot, &sources, &shaders).unwrap();
                 assert_eq!(mutation.kind, "emergency");
-                assert_eq!(mutation.payload, Value::Null);
+                assert_eq!(mutation.payload, json!({"session_only":true}));
                 assert_eq!(snapshot["config"]["enabled"], true);
             });
         }
@@ -2056,7 +2946,7 @@ mod tests {
                 snapshot["runtime"]["surface_visible"] = json!(true);
                 assert_eq!(
                     build(&snapshot, &sources, &shaders).unwrap().status,
-                    text("Работает · Full CPU", "Active · Full CPU")
+                    text("Захват окна · CPU", "Window capture · CPU")
                 );
                 for phase in [
                     "disabled",
@@ -2084,6 +2974,14 @@ mod tests {
 
         let (base, sources, shaders) = fixture();
         for (phase, backend) in [
+            ("active", "vulkan"),
+            ("active", "opengl"),
+            ("active", "d3d9"),
+            ("active", "d3d9-fullscreen"),
+            ("active", "d3d11"),
+            ("active", "d3d12"),
+            ("active", "d3d12-fullscreen"),
+            ("active", "d3d11-fullscreen"),
             ("active", "full-gpu"),
             ("active", "full-compatibility"),
             ("active", "lightweight"),
@@ -2115,6 +3013,22 @@ mod tests {
                 build(&snapshot, &sources, &shaders).unwrap()
             });
             assert_ne!(ru.status, en.status, "{phase}/{backend}");
+            if backend == "vulkan" {
+                assert!(ru.status.contains("Vulkan") && en.status.contains("Vulkan"));
+            }
+            if backend == "opengl" {
+                assert_eq!(ru.status, "Работает · OpenGL");
+                assert_eq!(en.status, "Active · OpenGL");
+            }
+            if backend == "d3d9" {
+                assert_eq!(ru.status, "Работает · Direct3D 9");
+                assert_eq!(en.status, "Active · Direct3D 9");
+            }
+            if let Some(api) = backend.strip_suffix("-fullscreen") {
+                let api = api.to_ascii_uppercase();
+                assert_eq!(ru.status, format!("Работает · {api}, полноэкранный режим"));
+                assert_eq!(en.status, format!("Active · {api} fullscreen"));
+            }
             assert!(!en.status.is_empty());
             assert!(
                 !en.status

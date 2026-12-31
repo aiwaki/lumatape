@@ -33,17 +33,24 @@ establishing a channel for the first time. The public-key file contains the base
 value produced by Tauri's signer.
 
 Before a release, update the version consistently in Cargo.toml, package.json and
-tauri.conf.json. The commands below are examples for version 0.3.1; use the new
+tauri.conf.json. The commands below are examples for version 0.3.7; use the new
 release's version and publication time when preparing it. The Windows build host
 needs the normal native dependencies, NSIS toolchain and Python `cryptography`
 package:
+
+Build the release with `LUMATAPE_BUILD_ADDON=ON`,
+`LUMATAPE_RESHADE_SDK=<ReShade 6.9.1 include directory>` and `LUMATAPE_BUILD_VULKAN=ON`.
+After `cmake --install`, check for `add-ons/LumaTape.addon64` and
+`vulkan/lumatape_vulkan.dll` under the native install directory. Both the
+installer and ZIP include the modules and licenses. Install ReShade separately.
 
 ```powershell
 # TAURI_SIGNING_PRIVATE_KEY and, if needed, TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 # are already supplied by the release owner; do not put them in command history.
 ./scripts/build-update.ps1 -PublicKeyFile C:\release-keys\lumatape.pub `
-  -PublishedAt '2026-10-08T00:00:00Z' -Version '0.3.1' `
+  -PublishedAt '2026-10-08T00:00:00Z' -Version '0.3.7' `
   -Commit '<source-commit>' -BuildTime '<build-time>' `
+  -Addon '<native-input>/add-ons/LumaTape.addon64' -VulkanLayer '<native-input>/vulkan/lumatape_vulkan.dll' `
   -NativeFrom '<native-input>' -LicenseFrom '<license-input>'
 ```
 
@@ -53,7 +60,7 @@ native install directory, the equivalent command is:
 ```sh
 # Signing environment supplied privately; never commit the private key.
 # LUMATAPE_COMMIT and LUMATAPE_BUILD_TIME identify the source and UTC build time.
-sh scripts/build-update.sh /absolute/native-install 0.3.1
+sh scripts/build-update.sh /absolute/native-install 0.3.7
 ```
 
 The cross-build uses the committed `desktop/src-tauri/updater.pub`. Both build
@@ -69,9 +76,9 @@ Already signed assets can be admitted without a rebuild:
 
 ```sh
 python3 scripts/prepare-update.py \
-  --installer LumaTape_0.3.1_x64-setup.exe \
-  --signature LumaTape_0.3.1_x64-setup.exe.sig \
-  --public-key lumatape.pub --version 0.3.1 \
+  --installer LumaTape_0.3.7_x64-setup.exe \
+  --signature LumaTape_0.3.7_x64-setup.exe.sig \
+  --public-key lumatape.pub --version 0.3.7 \
   --published-at 2026-10-08T00:00:00Z --output new-update-index
 ```
 

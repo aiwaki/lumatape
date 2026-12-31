@@ -55,17 +55,29 @@ func verifyCaptureFixture(target source, hwnd uintptr, executable string) error 
 	if n == 0 || syscall.UTF16ToString(class[:]) != "LumaTape.Native.TestCard" {
 		return errors.Join(errors.New("target is not the native testcard"), err)
 	}
+	if err := verifyProcessImage(target.PID, executable); err != nil {
+		return fmt.Errorf("capture fixture: %w", err)
+	}
+	property := win32.U16(animationControlName)
+	value, _, _ := user32.NewProc("GetPropW").Call(hwnd, uintptr(unsafe.Pointer(property)))
+	if value != 1 && value != 2 {
+		return errors.New("testcard was not started with --capture-smoke")
+	}
+	return nil
+}
+
+func verifyProcessImage(pid uint32, executable string) error {
 	kernel := syscall.NewLazyDLL("kernel32.dll")
-	h, _, err := kernel.NewProc("OpenProcess").Call(0x1000, 0, uintptr(target.PID))
+	h, _, err := kernel.NewProc("OpenProcess").Call(0x1000, 0, uintptr(pid))
 	if h == 0 {
-		return fmt.Errorf("open capture fixture: %w", err)
+		return fmt.Errorf("open process for identity check: %w", err)
 	}
 	defer kernel.NewProc("CloseHandle").Call(h)
 	var image [32768]uint16
 	size := uint32(len(image))
 	ok, _, err := kernel.NewProc("QueryFullProcessImageNameW").Call(h, 0, uintptr(unsafe.Pointer(&image[0])), uintptr(unsafe.Pointer(&size)))
 	if ok == 0 {
-		return fmt.Errorf("read fixture executable: %w", err)
+		return fmt.Errorf("read process executable: %w", err)
 	}
 	actual, err := os.Stat(syscall.UTF16ToString(image[:size]))
 	if err != nil {
@@ -73,12 +85,7 @@ func verifyCaptureFixture(target source, hwnd uintptr, executable string) error 
 	}
 	expected, err := os.Stat(executable)
 	if err != nil || !os.SameFile(actual, expected) {
-		return errors.Join(errors.New("capture fixture executable differs"), err)
-	}
-	property := win32.U16(animationControlName)
-	value, _, _ := user32.NewProc("GetPropW").Call(hwnd, uintptr(unsafe.Pointer(property)))
-	if value != 1 && value != 2 {
-		return errors.New("testcard was not started with --capture-smoke")
+		return errors.Join(errors.New("process executable differs"), err)
 	}
 	return nil
 }
@@ -151,7 +158,7 @@ func runCaptureHealthCase(p *peer, target source, hwnd uintptr, original rect, i
 	cfg := cloneMap(initial.Config)
 	cfg["enabled"], cfg["mode"], cfg["input_mode"] = true, "full", "mouse-exact"
 	cfg["target"] = map[string]any{"kind": "window", "window_title": target.Title, "monitor": 0}
-	cfg["capture"] = map[string]any{"transfer": options.Transfer}
+	cfg["capture"] = captureChoice(options.Transfer)
 	cfg["screen"].(map[string]any)["shape"] = "flat"
 	cfg["aspect"].(map[string]any)["enabled"] = false
 	for _, preset := range initial.Presets {
@@ -161,11 +168,21 @@ func runCaptureHealthCase(p *peer, target source, hwnd uintptr, original rect, i
 	}
 	cfg["effects"].(map[string]any)["intensity"] = 1
 	cfg["effects"].(map[string]any)["freeze_noise"] = false
+	if options.FullscreenResume {
+		if err = prepareFullscreen(p, target, hwnd, executable); err != nil {
+			return err
+		}
+	}
 	if _, err = p.request("apply", map[string]any{"config": cfg, "source": target, "expected_config": initial.Config, "expected_emergency_sequence": initial.EmergencySequence}); err != nil {
 		return err
 	}
 	if err = verifyCaptureFixture(target, hwnd, executable); err != nil {
 		return err
+	}
+	if options.FullscreenResume {
+		if err = restoreFullscreen(p, target, hwnd, executable); err != nil {
+			return err
+		}
 	}
 	user32.NewProc("SetForegroundWindow").Call(hwnd)
 	if win32.Foreground() != hwnd {
@@ -178,6 +195,11 @@ func runCaptureHealthCase(p *peer, target source, hwnd uintptr, original rect, i
 		s, err := awaitCaptureState(p, active)
 		if err != nil {
 			return err
+		}
+		if options.FullscreenResume {
+			if err = verifyFullscreenStack(p, hwnd); err != nil {
+				return err
+			}
 		}
 		return options.verifyMeasurement(s.Runtime.Backend, s.Runtime.Metrics, s.Runtime.FrameRates, time.Now())
 	}

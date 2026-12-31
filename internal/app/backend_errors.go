@@ -19,6 +19,38 @@ type BackendUnavailableError struct {
 func (e *BackendUnavailableError) Error() string { return e.Message }
 func (e *BackendUnavailableError) Unwrap() error { return e.Cause }
 
+// Keep native details in diagnostics. In particular older DLLs could not
+// distinguish Windows automatic color management in SDR from active HDR.
+func displayFailure(cause error) error {
+	if cause == nil {
+		return nil
+	}
+	text := cause.Error()
+	failure := &BackendUnavailableError{Cause: cause}
+	switch {
+	case text == "capture open: BGRA GPU sharing refused on all available adapters":
+		failure.Code = "bgra_sharing_unavailable"
+		failure.SuggestedBackend = "full-compatibility"
+		failure.Message = locale.Text("Видеодрайвер не смог передать кадр в OpenGL. Выберите перенос через CPU.", "The graphics driver couldn't share frames with OpenGL. Choose CPU transfer.")
+	case strings.Contains(text, "FP16 GPU interop unavailable"):
+		failure.Code = "hdr_gpu_interop_unavailable"
+		failure.SuggestedBackend = "full-compatibility"
+		failure.Message = locale.Text("Видеодрайвер не смог передать HDR-кадр. Попробуйте Full с переносом через CPU.", "The graphics driver couldn't share an HDR frame. Try Full with CPU transfer.")
+	case strings.Contains(text, "Cannot prepare HDR capture"), strings.Contains(text, "Cannot prepare HDR output"):
+		failure.Code = "hdr_unavailable"
+		failure.Message = locale.Text("Не удалось запустить HDR. Обновите видеодрайвер или выберите Lightweight.", "HDR couldn't start. Update your graphics driver or choose Lightweight.")
+	case strings.Contains(text, "Cannot determine source display color mode"), strings.Contains(text, "Cannot verify SDR"), strings.Contains(text, "Cannot determine capture monitor color mode"), strings.Contains(text, "display topology for HDR detection"), strings.Contains(text, "Display topology changed during HDR detection"), strings.Contains(text, "Cannot match capture monitor"):
+		failure.Code = "display_color_unknown"
+		failure.Message = locale.Text("Не удалось определить цветовой режим. Переместите игру целиком на один монитор и включите эффект снова.", "Couldn't determine the display color mode. Move the entire game window onto one monitor and try again.")
+	case strings.Contains(text, "Full mode supports SDR only"):
+		failure.Code = "capture_color_legacy"
+		failure.Message = locale.Text("Старая библиотека захвата блокирует HDR и некоторые режимы SDR. Обновите весь комплект LumaTape.", "This older capture library blocks HDR and some SDR modes. Update the entire LumaTape package.")
+	default:
+		return cause
+	}
+	return failure
+}
+
 func gpuUnavailable(cause error, compatibilitySupported bool) *BackendUnavailableError {
 	e := &BackendUnavailableError{Code: "gpu_interop_unavailable", Cause: cause,
 		Message: locale.Text("Быстрый GPU-перенос недоступен в этом драйвере.", "Fast GPU transfer is unavailable with this driver.")}

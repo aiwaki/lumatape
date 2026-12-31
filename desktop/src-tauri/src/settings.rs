@@ -152,8 +152,12 @@ mod tests {
             "quit",
             "shell",
             "open_file",
+            "launch-vulkan",
+            "model:launch-vulkan",
             "shader_import",
             "unknown",
+            "model:fullscreen:toggle",
+            "model:fullscreen:true",
             "model:source:zz",
         ] {
             assert!(!allowed_action(id), "{id}");
@@ -161,6 +165,8 @@ mod tests {
         for id in [
             "model:off",
             "model:power",
+            "model:fullscreen:on",
+            "model:fullscreen:off",
             "model:format:window",
             "model:format:off",
             "confirm",

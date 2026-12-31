@@ -52,6 +52,13 @@ func TestAutoCaptureOnlyKnownInteropFailure(t *testing.T) {
 				{errors.New("capture open: Full mode unavailable: this OpenGL driver lacks WGL_NV_DX_interop2; use Lightweight"), true},
 				{gpuUnavailable(errors.New("capture open: Full mode unavailable: this OpenGL driver lacks WGL_NV_DX_interop2; use Lightweight"), true), true},
 				{errors.New("HDR source unavailable"), false}, {errors.New("window closed"), false},
+				{displayFailure(errors.New("Cannot prepare HDR capture on a source display: FP16 GPU interop unavailable")), true},
+				{displayFailure(errors.New("Cannot prepare HDR output: device removed")), false},
+				{displayFailure(errors.New("Cannot determine source display color mode")), false},
+				{displayFailure(errors.New("capture open: BGRA GPU sharing refused on all available adapters")), true},
+				{displayFailure(errors.New("capture open; cleanup required: BGRA GPU sharing refused on all available adapters")), false},
+				{displayFailure(errors.New("capture frame: BGRA GPU sharing refused on all available adapters")), false},
+				{displayFailure(errors.New("capture open: BGRA GPU sharing refused on all available adapters\nclose failed")), false},
 				{errors.New("No hardware D3D11 adapter can share BGRA textures with the current OpenGL context; use Lightweight"), false},
 				{errors.New("WGC access denied"), false}, {errors.New("close capture failed"), false},
 			} {

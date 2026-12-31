@@ -43,6 +43,9 @@ func (b *emergencyBarrier) checkApply(p control.ApplyPayload, current config.Con
 	if err := b.check(p.ExpectedEmergencySequence); err != nil {
 		return &control.Failure{Code: "stale_emergency_sequence", Message: err.Error()}
 	}
+	if p.FullscreenWindow != nil && (p.Source == nil || p.Source.ProcessCreated == "" || p.Source.ID == "" || p.ReapplyWindowFormat || len(p.ExpectedConfig) == 0) {
+		return &control.Failure{Code: "invalid_payload", Message: locale.Text("Обновите список и выберите окно игры ещё раз.", "Refresh the list and reselect the game window.")}
+	}
 	if len(p.ExpectedConfig) == 0 {
 		if p.ReapplyWindowFormat {
 			return &control.Failure{Code: "invalid_payload", Message: locale.Text("повторное изменение окна требует актуального expected_config", "retrying a window resize requires the current expected_config")}

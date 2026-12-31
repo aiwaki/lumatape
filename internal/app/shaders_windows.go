@@ -25,7 +25,7 @@ func (a *application) loadShader(c config.Config) (shaderpack.Pack, error) {
 // Ownership is explicit: reused live pointers are borrowed, new candidates
 // belong to the caller until committed. Nothing here changes the live program.
 func (a *application) prepareLiveShader(c config.Config) (*render.ShaderProgram, bool, error) {
-	if c.Shader.ID == "" {
+	if c.Shader.ID == "" || c.Capture.Transfer == config.TransferDirect {
 		return nil, false, nil
 	}
 	disabled := a.cfg

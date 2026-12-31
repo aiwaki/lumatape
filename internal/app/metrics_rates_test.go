@@ -428,6 +428,7 @@ func TestCPUReadbackCountsDrainWhileCopyPending(t *testing.T) {
 	start := time.Unix(1000, 0)
 	m := NewFrameMetrics(start)
 	c := frameRateContext(true, true, true, 144)
+	c.HDRWhite = 2.5
 	c.WGCIntervalUS = 1000
 	for i := 0; i <= 60; i++ {
 		m.Observe(start.Add(time.Duration(i)*time.Second/60), FrameMetricSample{
@@ -441,7 +442,8 @@ func TestCPUReadbackCountsDrainWhileCopyPending(t *testing.T) {
 	requireFPS(t, got.FreshFrameFPS, 30)
 	last := m.FrameRates(now, false).LastSample
 	if got.DrainDrops != 30 || got.RefreshHz != 144 || last == nil ||
-		last.DrainDrops != 30 || last.RefreshHz != 144 || last.WGCIntervalUS != 1000 {
+		last.DrainDrops != 30 || last.RefreshHz != 144 || last.WGCIntervalUS != 1000 ||
+		got.HDRWhite != 2.5 || last.HDRWhite != 2.5 {
 		t.Fatalf("CPU pending readback: %+v, last=%+v", got, last)
 	}
 }

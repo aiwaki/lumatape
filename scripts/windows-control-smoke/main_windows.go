@@ -43,6 +43,7 @@ type source struct {
 	Title   string `json:"title"`
 }
 type snapshot struct {
+	Source            *source        `json:"source"`
 	EmergencySequence uint64         `json:"emergency_sequence"`
 	Config            map[string]any `json:"config"`
 	Presets           []struct {
@@ -50,6 +51,8 @@ type snapshot struct {
 		Effects map[string]any `json:"effects"`
 	} `json:"presets"`
 	Runtime struct {
+		FullscreenOwned    bool             `json:"fullscreen_owned"`
+		FullscreenActive   bool             `json:"fullscreen_active"`
 		RecoveryPending    bool             `json:"recovery_pending"`
 		Enabled            bool             `json:"enabled"`
 		Backend            string           `json:"backend"`
@@ -139,32 +142,37 @@ func run() (result error) {
 	engine := flag.String("engine", "", "exact engine executable path")
 	targetPID := flag.Uint("target-pid", 0, "already-running test card process PID")
 	targetTitle := flag.String("target-title", "", "optional exact title within target PID")
-	testCase := flag.String("case", "lifecycle", "lifecycle, eof, capabilities (Parallels), shaders, presets (Parallels), capture-health, or explicit input")
+	testCase := flag.String("case", "lifecycle", "lifecycle, eof, capabilities (Parallels), shaders (Parallels), presets, capture-health, borderless, or explicit input")
 	transfer := flag.String("transfer", "", "capture-health: compatibility (default) or gpu, without fallback")
 	gpuPacing := flag.String("gpu-pacing", "", "capture-health with gpu only: timer to compare against default pacing")
-	inputHelper := flag.String("input-helper", "", "input case: exact absolute path to separately built source-input executable")
-	targetExe := flag.String("target-exe", "", "input/capture-health case: exact absolute executable path of the owned test card")
+	inputHelper := flag.String("input-helper", "", "input, presets and optional shader checks: absolute path to source-input executable")
+	targetExe := flag.String("target-exe", "", "input, presets, shaders, capture-health or borderless: exact absolute executable path of the owned test card")
 	output := flag.String("output", "", "artifact directory (default private temp directory)")
 	gpuUnavailable := flag.Bool("expect-gpu-unavailable", false, "assert explicit GPU rejection preserves CPU configuration, for Parallels")
 	shaderFile := flag.String("shader-file", "", "shaders case: exact Amber CRT .lumatape.glsl example path")
 	secondShaderFile := flag.String("secondary-shader-file", "", "shaders case: exact Cold Bleed .lumatape.glsl example path")
 	startupTimeout := flag.Duration("startup-timeout", 15*time.Second, "bound process creation independently of protocol readiness (1s..60s)")
+	fullscreen := flag.Bool("fullscreen-resume", false, "capture-health: minimize the owned borderless testcard before applying and verify restore")
 	flag.Parse()
 	options, err := captureHealthOptions(*testCase, *transfer, *gpuPacing)
 	if err != nil {
 		return err
 	}
+	if *fullscreen && *testCase != "capture-health" {
+		return errors.New("--fullscreen-resume requires capture-health")
+	}
+	options.FullscreenResume = *fullscreen
 	if options.Transfer == "gpu" && *gpuUnavailable {
 		return errors.New("GPU capture-health requires a working GPU backend")
 	}
 	if *engine == "" || *targetPID == 0 || uint64(*targetPID) > uint64(^uint32(0)) {
 		return errors.New("--engine and --target-pid are required")
 	}
-	if *testCase != "lifecycle" && *testCase != "eof" && *testCase != "input" && *testCase != "capabilities" && *testCase != "shaders" && *testCase != "presets" && *testCase != "capture-health" {
-		return errors.New("--case must be lifecycle, eof, capabilities, shaders, presets, capture-health or input")
+	if *testCase != "lifecycle" && *testCase != "eof" && *testCase != "input" && *testCase != "capabilities" && *testCase != "shaders" && *testCase != "presets" && *testCase != "capture-health" && *testCase != "borderless" {
+		return errors.New("--case must be lifecycle, eof, capabilities, shaders, presets, capture-health, borderless or input")
 	}
-	if (*testCase == "capabilities" || *testCase == "presets") && !*gpuUnavailable {
-		return errors.New("capabilities/presets case requires --expect-gpu-unavailable for the explicit unsupported-GPU fixture")
+	if *testCase == "capabilities" && !*gpuUnavailable {
+		return errors.New("capabilities case requires --expect-gpu-unavailable for the explicit unsupported-GPU fixture")
 	}
 	if *testCase == "shaders" {
 		if !*gpuUnavailable {
@@ -188,9 +196,9 @@ func run() (result error) {
 				return fmt.Errorf("input executable %q is unavailable: %w", path, errors.Join(err, errors.New("regular executable file required")))
 			}
 		}
-	} else if *testCase == "capture-health" {
+	} else if *testCase == "capture-health" || *testCase == "borderless" {
 		if *inputHelper != "" || !filepath.IsAbs(*targetExe) {
-			return errors.New("capture-health requires absolute --target-exe and does not use --input-helper")
+			return fmt.Errorf("%s requires absolute --target-exe and does not use --input-helper", *testCase)
 		}
 	} else if *inputHelper != "" || *targetExe != "" {
 		return errors.New("--input-helper/--target-exe require explicit --case input, shaders or presets")
@@ -223,27 +231,32 @@ func run() (result error) {
 	emit("artifacts", dir)
 	// Never load or modify the user's real profile.
 	profile := filepath.Join(dir, "config.json")
-	if err = os.WriteFile(profile, []byte(`{"enabled":false}`), 0600); err != nil {
-		return err
-	}
-	assetRoot := ""
-	if *testCase == "shaders" || *testCase == "capture-health" {
-		assetRoot = filepath.Join(dir, "local-app-data")
-		if err = os.MkdirAll(assetRoot, 0700); err != nil {
+	if *testCase == "input" {
+		// Start on a real missing desktop profile. Never reuse an earlier
+		// source when verifying foreground activation with the hotkey.
+		folder, e := os.MkdirTemp(dir, "first-run-")
+		if e != nil {
+			return e
+		}
+		profile = filepath.Join(folder, "config.json")
+	} else {
+		data, err := json.Marshal(idleProfile(*testCase))
+		if err != nil {
 			return err
 		}
+		if err = os.WriteFile(profile, data, 0600); err != nil {
+			return err
+		}
+	}
+	assetRoot := filepath.Join(dir, "local-app-data")
+	if err = os.MkdirAll(assetRoot, 0700); err != nil {
+		return err
 	}
 	p, err := startPeer(enginePath, profile, dir, assetRoot, *startupTimeout, options.engineArgs()...)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if !p.finished {
-			_ = p.stdin.Close()
-			result = errors.Join(result, p.waitExit(20*time.Second))
-		}
-		_ = p.protocol.Close()
-	}()
+	defer func() { result = errors.Join(result, p.close()) }()
 	if err = p.ready(); err != nil {
 		return err
 	}
@@ -289,15 +302,24 @@ func run() (result error) {
 	}
 	emit("source", map[string]any{"source": chosen, "original_rect": original})
 	if *testCase == "presets" {
-		return runPresetsCase(p, *chosen, hwnd, original, initial, *inputHelper, *targetExe, dir)
+		return runPresetsCase(p, *chosen, hwnd, original, initial, *inputHelper, *targetExe, dir, *gpuUnavailable)
+	}
+	if *testCase == "borderless" {
+		return runBorderlessCase(p, *chosen, hwnd, initial, *targetExe, dir, *startupTimeout)
 	}
 	if *testCase == "capture-health" {
 		return runCaptureHealthCase(p, *chosen, hwnd, original, initial, *targetExe, dir, options)
 	}
+	if *testCase == "input" {
+		if err := firstShortcut(p, *chosen, hwnd, initial, *inputHelper, *targetExe, dir); err != nil {
+			return err
+		}
+	}
 	cfg := cloneMap(initial.Config)
+	cfg["auto_window"] = false // Pin this fixture before explicit geometry actions.
 	cfg["enabled"], cfg["mode"], cfg["input_mode"] = true, "full", "mouse-exact"
 	cfg["target"] = map[string]any{"kind": "window", "window_title": chosen.Title, "monitor": 0}
-	cfg["capture"] = map[string]any{"transfer": "compatibility"}
+	cfg["capture"] = captureChoice("compatibility")
 	if *testCase == "input" {
 		cfg["hotkeys"] = map[string]any{"toggle": "Ctrl+Shift+9", "emergency": "Ctrl+Shift+0"}
 	}
@@ -317,6 +339,11 @@ func run() (result error) {
 	if *testCase == "shaders" {
 		return runShadersCase(p, *chosen, hwnd, original, initial, cfg, *shaderFile, *secondShaderFile, *inputHelper, *targetExe, dir)
 	}
+	if *testCase == "lifecycle" {
+		if err = rejectUnapprovedCapture(p, *chosen, hwnd, initial, cfg); err != nil {
+			return err
+		}
+	}
 	appliedReply, err := p.request("apply", map[string]any{"config": cfg, "source": chosen, "expected_emergency_sequence": initial.EmergencySequence})
 	if err != nil {
 		return err
@@ -332,7 +359,7 @@ func run() (result error) {
 	if (client.Right-client.Left)*3 != (client.Bottom-client.Top)*4 {
 		return fmt.Errorf("actual client is not 4:3: %+v", client)
 	}
-	if applied.Config["mode"] != "full" || applied.Config["capture"].(map[string]any)["transfer"] != "compatibility" {
+	if !captureSelected(applied.Config, "compatibility") || applied.Source == nil || applied.Source.ID != chosen.ID || applied.Runtime.Compatibility.State != "available" {
 		return errors.New("applied backend is not explicit Full CPU")
 	}
 	emit("full_cpu_window43_applied", map[string]any{"client": client, "config": applied.Config})
@@ -358,13 +385,17 @@ func run() (result error) {
 	}
 	if *gpuUnavailable {
 		gpu := cloneMap(applied.Config)
-		gpu["capture"] = map[string]any{"transfer": "gpu"}
+		gpu["capture"] = captureChoice("gpu")
 		rejected, err := p.requestRaw("apply", map[string]any{"config": gpu, "source": chosen, "expected_emergency_sequence": applied.EmergencySequence})
 		if err != nil {
 			return err
 		}
 		if rejected.OK {
 			return errors.New("GPU unexpectedly available; this rejection fixture is not applicable")
+		}
+		var failure backendFailure
+		if err = json.Unmarshal(rejected.Error, &failure); err != nil || failure.Code != "gpu_interop_unavailable" || failure.Applied || failure.Unsaved {
+			return fmt.Errorf("expected a GPU interop rejection, got %s", rejected.Error)
 		}
 		after, err := decodeSnapshot(rejected.Result)
 		if err != nil {
@@ -515,6 +546,9 @@ func startPeer(engine, profile, dir, assetRoot string, startupTimeout time.Durat
 		// --config does not control the shader library. Isolate only this child
 		// (including logs) so smoke imports never enter the user's real library.
 		cmd.Env = isolatedShaderEnvironment(os.Environ(), assetRoot)
+		// Keep each capture-health run on a single schedule for the A/B.
+		// Old engines ignore this child-only variable.
+		cmd.Env = append(cmd.Env, "LUMATAPE_PACING_PROBE=off")
 	}
 	// Match the Tauri host: suppress a console without overriding the engine's
 	// first ShowWindow call with STARTF_USESHOWWINDOW/SW_HIDE.
@@ -672,6 +706,15 @@ func (p *peer) requestRaw(kind string, payload any) (envelope, error) {
 		}
 	}
 }
+func (p *peer) close() error {
+	defer p.protocol.Close()
+	if p.finished {
+		return nil
+	}
+	_ = p.stdin.Close()
+	return p.waitExit(20 * time.Second)
+}
+
 func (p *peer) waitExit(limit time.Duration) error {
 	if p.finished {
 		return nil

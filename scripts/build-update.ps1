@@ -1,7 +1,9 @@
 param(
   [Parameter(Mandatory=$true)][string]$PublicKeyFile,
   [Parameter(Mandatory=$true)][string]$PublishedAt,
-  [string]$Version='0.3.6',
+  [Parameter(Mandatory=$true)][string]$Addon,
+  [Parameter(Mandatory=$true)][string]$VulkanLayer,
+  [string]$Version='0.3.7',
   [string]$Commit='working-tree',
   [string]$BuildTime='unknown',
   [string]$NativeFrom='',
@@ -10,6 +12,8 @@ param(
 )
 # Local signed installer candidate only. No key generation or publication.
 $ErrorActionPreference='Stop'
+$Addon=(Resolve-Path -LiteralPath $Addon).ProviderPath
+$VulkanLayer=(Resolve-Path -LiteralPath $VulkanLayer).ProviderPath
 $root=Split-Path -Parent $PSScriptRoot
 if($Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'){throw 'Version must be a stable X.Y.Z version'}
 foreach($part in $Version.Split('.')){if([uint64]$part -gt 65535){throw 'Version exceeds the Windows resource range'}}
@@ -26,7 +30,7 @@ Push-Location $root
 try {
   $env:LUMATAPE_UPDATE_ENDPOINT=$endpoint
   $env:LUMATAPE_UPDATE_PUBLIC_KEY=$key
-  & "$PSScriptRoot/build-desktop.ps1" -Version $Version -Commit $Commit -BuildTime $BuildTime -NativeFrom $NativeFrom -LicenseFrom $LicenseFrom -WindowsSdkVersion $WindowsSdkVersion
+  & "$PSScriptRoot/build-desktop.ps1" -Version $Version -Commit $Commit -BuildTime $BuildTime -NativeFrom $NativeFrom -LicenseFrom $LicenseFrom -WindowsSdkVersion $WindowsSdkVersion -Addon $Addon -VulkanLayer $VulkanLayer
   if(-not $?){throw 'Desktop build failed'}
   New-Item -ItemType Directory -Path $output | Out-Null
   $overlay=Join-Path $output 'tauri-update.json'
@@ -45,7 +49,7 @@ try {
   }
   python scripts/prepare-update.py --installer (Join-Path $output $name) --signature (Join-Path $output "$name.sig") --public-key $PublicKeyFile --version $Version --published-at $PublishedAt --output (Join-Path $output 'index')
   if($LASTEXITCODE -ne 0){throw 'Installer signature/admission failed; do not publish the candidate'}
-  python scripts/package-desktop.py --shell desktop/src-tauri/target/x86_64-pc-windows-msvc/release/lumatape.exe --engine desktop/src-tauri/resources/engine --licenses build/desktop-licenses --version $Version --revision $Commit --build-time $BuildTime --update-channel configured
+  python scripts/package-desktop.py --shell desktop/src-tauri/target/x86_64-pc-windows-msvc/release/lumatape.exe --engine desktop/src-tauri/resources/engine --licenses build/desktop-licenses --version $Version --revision $Commit --build-time $BuildTime --update-channel configured --addon $Addon --vulkan-layer $VulkanLayer
   if($LASTEXITCODE -ne 0){throw 'Final package failed'}
   Write-Output "Local update candidate ready: $output. Not published or runtime-qualified."
 } finally {

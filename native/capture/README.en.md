@@ -10,17 +10,17 @@ there. The static MSVC runtime avoids a separate redistributable DLL dependency.
 
 ## Capture and GPU transfer
 
-The bridge supports **SDR top-level window capture only**. It does not capture
-monitors. The default GPU transfer requires WGC, the exact `WGL_NV_DX_interop` and
-`WGL_NV_DX_interop2` extension tokens, and their entry points. Hardware
-adapters are probed by creating the same BGRA D3D11 texture used at runtime,
-registering it with the current GL context, locking it, checking its dimensions,
-and unlocking it. A matching vendor name or an extension string alone does not
-qualify the adapter. A driver failure leaves Lightweight mode available in the
-host; there is no hidden CPU screenshot fallback.
+The bridge captures a top-level window in SDR or HDR. GPU transfer requires
+`WGL_NV_DX_interop` and `WGL_NV_DX_interop2`. The bridge tests registration,
+locking and dimensions using the actual texture format. HDR also requires a
+separate FP16 render target. In Automatic mode the engine can retry with CPU
+transfer when the driver cannot share these textures.
+For SDR this includes drivers that advertise both WGL extensions but reject
+opening the device or registering the test texture on every working adapter.
+Failures during allocation, locking or cleanup do not qualify for that retry.
 
-In GPU mode there is one GPU copy per updated frame: WGC surface → private client-area BGRA
-texture → GL sampling under an interop lock. This is GPU-only, **not zero-copy**.
+WGC copies the client crop into a private GPU texture. HDR adds a second
+GPU copy from the render target to the DXGI back buffer.
 WGL lock/unlock transfers ownership and synchronizes GPU access; therefore a
 lock can wait for the GPU even though `TryGetNextFrame` never waits for a frame.
 The frame pool has two buffers and each host acquire drains at most two frames,
@@ -33,11 +33,12 @@ multithread-protected D3D immediate context.
 `vhs_capture_open_ex` selects the transfer method explicitly without changing ABI
 version 1 or the 56-byte frame. Transfer `0` is the default GPU path (also used
 by the original `vhs_capture_open`); transfer `1` is **Compatibility (CPU)**.
-There is no automatic fallback. Compatibility still captures the selected HWND
+Only the host can select a fallback. Compatibility captures the selected HWND
 through WGC, but copies its client crop into a `D3D11_USAGE_STAGING` texture,
-maps it for CPU reading and uploads BGRA bytes into an ordinary GL RGBA8 texture.
-It needs no NV interop extension. The same SDR, target, cursor and geometry
-checks remain enforced. This is a slower transfer path, not proof of GPU interop.
+maps it for CPU reading and uploads the pixels to OpenGL. SDR uses BGRA8 and
+GL RGBA8. HDR uses RGBA16F throughout and adds a GL readback and CPU transfer
+to DXGI. The `cpu_transfer_100ns` metric covers input only. Output costs count
+toward Release and Present.
 
 Compatibility retains at most one WGC frame while a staging copy is pending.
 `Map(READ, DO_NOT_WAIT)` is tried once per acquire stage and does not wait for a
@@ -88,8 +89,9 @@ sequence is cumulative; source serial counts successfully uploaded frames.
 none was dequeued). `source_idle_100ns` measures time since the latest WGC
 dequeue (-1 before any frame), while `pending_age_100ns` measures the currently
 pending readback's age. These distinguish upstream inactivity from a pending
-copy, but do not prove why a source stopped producing content. GPU mode has
-only acquire duration/sequence/serial; CPU phases remain zero/sentinels. Hosts
+copy, but do not prove why a source stopped producing content. GPU mode also tracks incoming
+age, source idle time, copy submission, Flush and frame close. CPU phases
+remain zero or unavailable. Hosts
 must treat a missing optional export as unavailable diagnostics for old DLLs.
 
 ## ABI and resource ownership
@@ -110,13 +112,22 @@ The same rule applies if Open reports an error but returns a non-null handle:
 that means partial-initialization cleanup failed. The handle stays alive for a
 Close retry; it must not be silently discarded by the language binding.
 
+Before stopping WGC, the engine flushes D3D11 work and releases any frame
+awaiting CPU readback. `GraphicsCaptureSession.Close` can block when the game
+window closes. A separate MTA thread closes the session and frame pool while
+the owner handles synchronous window messages for up to 1.5 seconds. On timeout,
+Close reports an error. A retry polls the same thread. If cleanup is still
+pending, the engine retains the DLL and capture objects until process exit.
+The bridge blocks nested calls on the same handle. Once shutdown starts,
+only a Close retry may access that handle.
+
 ## Geometry, color and source state
 
 Textures are client-area crops in physical pixels. WGC's captured extent must
 match either the current client area or DWM's extended frame bounds; arbitrary
 offsets are never guessed. During resize/DPI transitions mismatched frames are
 dropped and the pool is recreated. Persistent unresolvable geometry becomes an
-explicit error. Texture row `v=0` is the image's **top** row. Sampling returns
+explicit error. Texture row `v=0` is the image's **top** row. In SDR, sampling returns
 normal RGBA channels from BGRA storage. Values are sRGB-encoded UNORM, not an
 sRGB GL texture; the shader must explicitly decode for linear-light processing
 and encode on output. Alpha should not mix Full output with the original game.
@@ -151,11 +162,30 @@ Captured cursors are explicitly disabled and read back. The capture bridge does 
 hide the system cursor. The OS capture border is left under system control.
 Current-process windows are rejected. Closing/reusing a source HWND is detected
 with the WGC Closed event and original PID/thread identity. Minimized/hidden
-sources do not produce a usable texture. All intersected source displays must
-report Advanced Color disabled; unknown color state is rejected conservatively.
-Color state is rechecked when source geometry changes and once per second, so a
-system color toggle can take up to one second to stop Full output. There is no
-HDR conversion or automatic change to Windows HDR settings.
+sources do not produce a usable texture. The bridge checks the active color mode
+of each display the client area intersects. Windows can use Advanced Color for SDR
+with automatic color management. On older Windows versions the bridge checks the
+matching DXGI output if the result is ambiguous. Unknown modes stop capture.
+LumaTape leaves Windows display settings unchanged.
+
+## Full HDR
+
+`vhs_capture_open_color` sets `white_milli` to zero for SDR. If any display uses
+HDR, the value gives SDR white in thousandths of 80 nits for the HDR display with
+the largest overlap. It defaults to 1000 if Windows cannot report the level.
+Legacy entry points support SDR only. A change to mode or white level makes
+`acquire` return 2 without a lock. Hide the overlay, close the session and reopen.
+Checks run on geometry changes and once a second.
+
+After acquiring scRGB, call `vhs_capture_begin_hdr`, render with the top row at
+y=0, call `vhs_capture_release`, then validate frame freshness.
+`vhs_capture_present_hdr` submits linear scRGB to DirectComposition via DXGI on
+the same overlay window. RGB values outside 0…1 survive the transport.
+
+With `BUILD_TESTING=ON`, run `lumatape_capture_hdr_smoke.exe` from the build
+directory on a Windows desktop. It exercises CPU and GPU FP16 presentation,
+resize and reopen on a hidden window. Brightness still requires a
+[physical HDR display](../../docs/WINDOWS_VALIDATION.en.md).
 
 ## Validation and recorded results
 

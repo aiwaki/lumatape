@@ -13,7 +13,9 @@ test ! -e "$output" || { echo 'Update staging exists; preserve it before a new b
 export LUMATAPE_UPDATE_ENDPOINT='https://github.com/aiwaki/lumatape/releases/latest/download/latest.json'
 export LUMATAPE_UPDATE_PUBLIC_KEY
 LUMATAPE_UPDATE_PUBLIC_KEY=$(cat desktop/src-tauri/updater.pub)
-sh scripts/build-desktop.sh "$native" "$version"
+addon="$native/add-ons/LumaTape.addon64"
+layer="$native/vulkan/lumatape_vulkan.dll"
+sh scripts/build-desktop.sh "$native" "$version" "" "$addon" "$layer"
 mkdir -p "$output"
 python3 - "$output/tauri-update.json" <<'PY'
 import json, os, sys
@@ -36,5 +38,6 @@ python3 scripts/prepare-update.py --installer "$output/$name" --signature "$outp
 # bundle marker to NSS inside NSIS, then restores UNK for the portable binary.
 python3 scripts/package-desktop.py --shell desktop/src-tauri/target/x86_64-pc-windows-msvc/release/lumatape.exe \
     --engine desktop/src-tauri/resources/engine --licenses build/desktop-licenses \
-    --version "$version" --revision "$LUMATAPE_COMMIT" --build-time "$LUMATAPE_BUILD_TIME" --update-channel configured
+    --version "$version" --revision "$LUMATAPE_COMMIT" --build-time "$LUMATAPE_BUILD_TIME" --update-channel configured \
+    --addon "$addon" --vulkan-layer "$layer"
 echo "Signed candidate: $output. Publication and Windows runtime qualification are separate."

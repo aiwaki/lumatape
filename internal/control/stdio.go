@@ -72,8 +72,19 @@ func New(in io.ReadCloser, out io.WriteCloser) *Server {
 }
 
 func (s *Server) Done() <-chan struct{} { return s.done }
-func (s *Server) Err() error            { s.mu.Lock(); defer s.mu.Unlock(); return s.err }
-func (s *Server) SetWake(wake func())   { s.mu.Lock(); s.wake = wake; s.mu.Unlock() }
+
+// PendingStop lets a slow automatic preflight abort before a queued stop is
+// dispatched on the render thread. Next still owns and acknowledges the request.
+func (s *Server) PendingStop() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return len(s.emergency) != 0 || len(s.quit) != 0
+	}
+}
+func (s *Server) Err() error          { s.mu.Lock(); defer s.mu.Unlock(); return s.err }
+func (s *Server) SetWake(wake func()) { s.mu.Lock(); s.wake = wake; s.mu.Unlock() }
 func (s *Server) notify() {
 	s.mu.Lock()
 	wake := s.wake

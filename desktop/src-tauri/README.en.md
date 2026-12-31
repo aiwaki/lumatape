@@ -96,7 +96,7 @@ the ICO in the executables; it does not redraw the icon.
 ## Native menu and capture capability
 
 Left-click opens settings. Right-click opens the Windows menu with the actual status,
-one **Turn on / Turn off** action, **Game**, **Effect**,
+one **Turn on / Pause / Turn off** action, **Game**, **Effect**,
 **Add effect from file…**, **Settings…**,
 **Tools**, and **Quit**. **Keep display mode** appears only while a display
 change awaits confirmation. **Settings…** opens a local window for game, effect
@@ -118,6 +118,18 @@ format, resolution, scaling, distortion and DAR. **Performance** shows processin
 mode, new frames and total presentations including repeats. **More** contains
 hotkeys, autostart, the effects folder and updates. Selections apply
 immediately, without a form draft. Invalid combinations are disabled.
+
+With **In-game** selected, open **Screen → In-game framing**. **Fit 4:3** keeps the entire
+frame visible and adds bars as needed. **Crop 4:3** fills the screen and trims
+the edges. Both options enable **Allow arbitrary distortion**. **Original**
+restores the original proportions without cropping and leaves the distortion
+setting alone. The window size and Windows resolution stay the same.
+
+**Curved CRT** works in-game with either input setting. If the game draws its
+own cursor, it curves with the image. The system cursor stays in place, so it
+can miss buttons after curvature or aspect ratio changes.
+
+To resize the window or change the Windows resolution, choose **Windows capture**.
 **Make window 4:3** resizes the client area once, fitting the window into the
 monitor's work area with borders and DPI accounted for. The transaction verifies
 actual geometry and rolls back failure. Window and system methods do not add a
@@ -132,9 +144,11 @@ state after successful restoration; closing during confirmation performs an
 emergency off. Masking is not offered; its old profiles and recovery records
 remain readable.
 
-For a curved screen with a mouse, choose **Screen → Scaling and aspect ratio → Image distortion →
-Accurate clicks** and **Game → Screen shape → Curved CRT**, with Full Auto,
-GPU or compatible CPU processing. The built-in screen shape projects the system
+To project the system cursor onto the curved screen, first select a specific
+game window, then choose **Windows capture**. Restore the original proportions
+and select **Fit entire image**. Choose **Screen → Scaling and aspect ratio →
+Image distortion → Accurate clicks** and **Game → Screen shape → Curved CRT**.
+LumaTape projects the system
 cursor onto the curved image while leaving Windows cursor coordinates, mouse
 events, Raw Input and capture unchanged. Flat and rounded shapes keep their
 original pixel positions. Crop/stretch and custom DAR require **Allow arbitrary distortion**;
@@ -148,20 +162,23 @@ image. Real games, physical host input and Parallels host-cursor visibility need
 separate qualification; see the
 [Windows protocol](../../docs/WINDOWS_VALIDATION.en.md).
 
-The model reads the authoritative config without migrating it. Explicit effect
-selection or Power-on sets intensity to 1. Selecting a full effect for a
-window from Lightweight selects Full Auto; source, shape, format, hotkeys and
-filter enabled state otherwise survive effect changes. The existing saved
-shader parameter values survive reselecting the same immutable asset.
+New profiles use In-game, Active window, VHS Tape and Ctrl+Shift+9 / Ctrl+Shift+0.
+Pause stops waiting for a game. Without a compatible host, capture stays off.
+If `add-ons/LumaTape.addon64` is present, **How to connect the module** opens
+the setup instructions and a warning about online bans under Performance.
 
-New profiles use Auto and Ctrl+Shift+9 / Ctrl+Shift+0. Existing manual modes and
-bindings are retained. **More → Hotkeys** offers that pair and
+Selecting an effect or launching the test scene never grants capture permission.
+The test scene opens without an effect in **In-game** mode. To try a custom
+shader, choose **Windows capture** and select the test scene window.
+Reselecting a custom shader keeps its parameter values.
+
+**More → Hotkeys** offers that pair and
 Ctrl+Alt+F9 / Ctrl+Alt+F10; an existing custom pair is shown and retained until
 another profile is explicitly selected. There is no custom key recorder in the
 tray. Go registers the replacement pair transactionally. **Tools → Test keyboard shortcuts…** reports registration separately from commands actually
 received while the native test message is open. Those commands act for real.
 
-Auto tries GPU first and permits CPU only for classified interop failures.
+Windows capture tries GPU first and permits CPU only for classified interop failures.
 Missing prerequisites are detected in the current GL context. Even when all
 prerequisites are present, support remains unconfirmed until a successful capture Open. Generic source,
 device or HDR failures are not fallback reasons. Actual backend and requested

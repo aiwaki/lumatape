@@ -70,6 +70,13 @@ func (a *application) setCaptureCapability(transfer string, err error) {
 	}
 }
 
+func (a *application) loadCaptureBridge() {
+	if a.library == nil && a.captureError == nil && a.directory != "" {
+		a.library, a.captureError = capture.Load(a.directory)
+		a.probeGPUCapability()
+	}
+}
+
 func (a *application) probeGPUCapability() {
 	if a.library == nil {
 		return
@@ -84,21 +91,45 @@ func (a *application) probeGPUCapability() {
 }
 
 func (a *application) capturePreflight(next config.Config) error {
-	if next.Mode == "full" && next.Capture.Transfer == config.TransferGPU && a.gpuCapability.State == "unavailable" {
+	if next.Mode != "full" || next.Capture.Transfer == config.TransferDirect {
+		return nil
+	}
+	if !windowCaptureAllowed(next, a.controllerPID != 0) {
+		return captureConsentError()
+	}
+	a.loadCaptureBridge()
+	if next.Capture.Transfer == config.TransferGPU && a.gpuCapability.State == "unavailable" {
 		return gpuUnavailable(capture.ErrGPUInteropUnavailable, a.library.SupportsCompatibility())
 	}
 	return nil
 }
 
-func (a *application) openCandidate(next config.Config, target win32.Window) (*capture.Capture, error) {
+// Validate DLL support even when a minimized source prevents opening WGC.
+// Merely saving preferences or disabling an effect doesn't require the DLL.
+func (a *application) captureBridgeReady(next config.Config) error {
+	if !windowCaptureAllowed(next, a.controllerPID != 0) {
+		return captureConsentError()
+	}
 	if err := a.capturePreflight(next); err != nil {
+		return err
+	}
+	if a.library == nil {
+		return fmt.Errorf(locale.Text("Full недоступен: %v", "Full is unavailable: %v"), a.captureError)
+	}
+	cpu := next.Capture.Transfer == config.TransferCompatibility || (next.Capture.Transfer == config.TransferAuto &&
+		a.gpuCapability.State == "unavailable" && a.gpuCapability.Code == "gpu_interop_unavailable")
+	if cpu && !a.library.SupportsCompatibility() {
+		return errors.New(locale.Text("Full CPU требует обновлённую capture DLL", "Full CPU requires an updated capture DLL"))
+	}
+	return nil
+}
+
+func (a *application) openCandidate(next config.Config, target win32.Window) (*capture.Capture, error) {
+	if err := a.captureBridgeReady(next); err != nil {
 		return nil, err
 	}
 	if !win32.SameProcess(target.Handle, target.PID) {
 		return nil, fmt.Errorf(locale.Text("окно источника закрыто или изменилось; выберите открытое окно", "the source window has closed or changed; select an open window"))
-	}
-	if a.library == nil {
-		return nil, fmt.Errorf(locale.Text("Full недоступен: %v", "Full is unavailable: %v"), a.captureError)
 	}
 	preference := next.Capture.Transfer
 	transfer := preference
@@ -125,6 +156,12 @@ func (a *application) openCandidate(next config.Config, target win32.Window) (*c
 		if kind == config.TransferGPU && !a.quit && isMissingGPUInterop(err) {
 			a.record("gpu_open_rejected", map[string]any{"detail": err.Error()})
 			err = gpuUnavailable(err, a.library.SupportsCompatibility())
+		} else if err != nil && !a.quit {
+			err = displayFailure(err)
+			var backend *BackendUnavailableError
+			if errors.As(err, &backend) {
+				a.record("capture_color_rejected", map[string]any{"code": backend.Code, "detail": backend.Cause.Error()})
+			}
 		}
 		a.setCaptureCapability(kind, err)
 		return candidate, err
@@ -153,6 +190,11 @@ func (a *application) disableFilter() error {
 	// Repeating an explicit off must not retry a suspended capture or replay
 	// another setting. An existing unsaved warning remains authoritative.
 	if !a.cfg.Enabled {
+		a.automatic.paused = a.cfg.AutoWindow
+		a.automatic.reset()
+		if a.ownsFullscreen() {
+			return a.setFullscreenWindow(false)
+		}
 		return nil
 	}
 	next := a.cfg
@@ -160,9 +202,13 @@ func (a *application) disableFilter() error {
 	return a.ApplyDraft(next)
 }
 
-func (a *application) applyPreferences(next config.Config, explicitGeometry, persist bool, selected []win32.Window, reapplyWindow bool) (err error) {
+func (a *application) applyPreferences(next config.Config, explicitGeometry, persist bool, selected []win32.Window, reapplyWindow bool) error {
+	return a.applyWithOrigin(next, explicitGeometry, persist, selected, reapplyWindow, win32.Window{}, automaticSource{})
+}
+
+func (a *application) applyWithOrigin(next config.Config, explicitGeometry, persist bool, selected []win32.Window, reapplyWindow bool, origin win32.Window, automatic automaticSource) (err error) {
 	defer func() {
-		if err != nil {
+		if err != nil && !errors.Is(err, errAutomaticSourceChanged) {
 			a.lastError = err.Error()
 			var applied *AppliedSettingsError
 			if errors.As(err, &applied) {
@@ -182,6 +228,12 @@ func (a *application) applyPreferences(next config.Config, explicitGeometry, per
 		}
 	}()
 	loaded := next
+	if next.Mode == "full" && next.Capture.Transfer != config.TransferDirect && !windowCaptureAllowed(next, a.controllerPID != 0) {
+		return captureConsentError()
+	}
+	if a.controllerPID != 0 && next.AutoWindow && next.Screen.Shape == config.ShapeConvex && next.Capture.Transfer != config.TransferDirect {
+		return errors.New(locale.Text("Для выпуклого экрана сначала выберите конкретное окно.", "Select a specific window before using the curved screen."))
+	}
 	if len(selected) > 0 && next.Target.Kind == "window" {
 		next.Target.WindowTitle = selected[0].Title
 	}
@@ -196,6 +248,9 @@ func (a *application) applyPreferences(next config.Config, explicitGeometry, per
 	plan, err := planTransition(a.cfg, next, explicitGeometry)
 	if err != nil {
 		return err
+	}
+	if a.ownsFullscreen() && next.Aspect.Enabled {
+		return errors.New(locale.Text("Сначала нажмите «Вернуть окно», затем выберите 4:3.", "Restore the window before selecting 4:3."))
 	}
 	if reapplyWindow {
 		if !explicitGeometry {
@@ -217,11 +272,20 @@ func (a *application) applyPreferences(next config.Config, explicitGeometry, per
 		}
 	}()
 	activatingCapture := (!a.cfg.Enabled && next.Enabled) || (!a.cfg.Aspect.Enabled && next.Aspect.Enabled)
-	resumingCapture := next == a.cfg && a.suspended && (next.Enabled || next.Aspect.Enabled)
+	// A game can change its caption during recovery. The explicit automatic
+	// HWND must still be preflighted before lifting suspension in that case.
+	resumingCapture := (next == a.cfg || automatic.handle != 0) && a.suspended && (next.Enabled || next.Aspect.Enabled)
 	if plan.Capture || activatingCapture || resumingCapture || plan.ApplyWindow || plan.ApplySystem {
 		// Reject a proven unsupported backend before resolving sources,
 		// registering keys, hiding presentation or restoring/changing geometry.
-		if err = a.capturePreflight(next); err != nil {
+		if plan.Capture && a.controllerPID != 0 && windowCaptureAllowed(next, true) {
+			// A transition out of direct mode must also roll back cleanly
+			// when there is no live source to test the capture bridge on.
+			err = a.captureBridgeReady(next)
+		} else {
+			err = a.capturePreflight(next)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -265,12 +329,24 @@ func (a *application) applyPreferences(next config.Config, explicitGeometry, per
 	}
 	var candidate *capture.Capture
 	resolved := a.resolvedTransfer
-	if deferCapture {
+	if deferCapture || next.Capture.Transfer == config.TransferDirect || (!next.Enabled && !next.Aspect.Enabled && plan.Capture) {
 		resolved = ""
 	} else if next.Mode == "full" && (plan.Capture || (resumingCapture && target.Handle != 0) || (activatingCapture && a.capture == nil)) {
-		candidate, err = a.openCandidate(next, target)
-		if err != nil {
-			return err
+		// Alt+Tab can minimize a fullscreen game before the user selects
+		// it. WGC cannot open a zero-sized client. Keep its exact identity,
+		// then let frame() open it after visibility and geometry settle.
+		client, boundsErr := win32.ClientBounds(target.Handle)
+		live := win32.SameProcess(target.Handle, target.PID) && win32.CaptureSourceAllowed(target.Handle)
+		if waitForRestoredSource(plan, live, win32.Visible(target.Handle), boundsErr == nil && (client.W <= 0 || client.H <= 0)) {
+			if err = a.captureBridgeReady(next); err != nil {
+				return err
+			}
+			resolved = ""
+		} else {
+			candidate, err = a.openCandidate(next, target)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	if candidate != nil {
@@ -284,6 +360,16 @@ func (a *application) applyPreferences(next config.Config, explicitGeometry, per
 			}
 		}
 	}()
+	// WGC startup can take long enough for an Alt+Tab. Keep the
+	// candidate under deferred cleanup until we recheck the original target.
+	if origin.Handle != 0 {
+		if _, err = a.hotkeyWindow(origin); err != nil {
+			return err
+		}
+	}
+	if automatic.handle != 0 && !a.automaticStillCurrent(automatic) {
+		return errAutomaticSourceChanged
+	}
 	previous, previousTarget := a.cfg, a.target
 	previousMonitor := a.monitorDevice
 	hadHotkeys := a.tray.HotkeysRegistered()
@@ -309,7 +395,16 @@ func (a *application) applyPreferences(next config.Config, explicitGeometry, per
 		}
 	}()
 	a.hide()
-	if plan.RestoreFormat {
+	// A projected-pointer helper stays alive after Stop(). A later direct
+	// renderer would interpret that dormant helper as an active cursor and
+	// reset the presentation ticket on every frame. Release it once here.
+	if (next.Capture.Transfer == config.TransferDirect || next.Screen.Shape != config.ShapeConvex) && a.pointerSession != nil && a.pointerFailure == nil {
+		if err = a.closeProjectedPointer(); err != nil {
+			a.failTerminal(err, false)
+			return err
+		}
+	}
+	if plan.RestoreFormat || (a.ownsFullscreen() && previous.Enabled && !next.Enabled) {
 		if err = a.closeCapture(); err != nil {
 			return err
 		}
@@ -356,6 +451,14 @@ func (a *application) applyPreferences(next config.Config, explicitGeometry, per
 	if plan.Source || plan.Capture || plan.ApplyWindow || plan.ApplySystem || resumingCapture || previous.Enabled != next.Enabled {
 		a.captureRecovery.Reset()
 	}
+	sameSource := previousTarget.Handle == target.Handle && previousTarget.PID == target.PID
+	a.automatic.committedSource(previous, next, automatic.handle != 0 && sameSource)
+	if !sameSource || plan.Capture || previous.Enabled != next.Enabled {
+		a.direct.rejected = directEndpoint{}
+	}
+	if !sameSource {
+		a.order = overlayOrder{}
+	}
 	a.cfg, a.target = next, target
 	a.resolvedTransfer = resolved
 	a.resetFrameMetrics()
@@ -367,15 +470,21 @@ func (a *application) applyPreferences(next config.Config, explicitGeometry, per
 	}
 	a.suspended = false
 	a.lastError = ""
-	a.setPhase("ready", locale.Text("Настройки применены; ожидается активное окно источника", "Settings applied; waiting for the source window to become active"))
+	if !next.Enabled && a.canFollowForeground() {
+		a.waitForActiveWindow()
+	} else if !next.Enabled && !next.Aspect.Enabled {
+		a.setPhase("disabled", locale.Text("Эффект выключен", "Effect disabled"))
+	} else {
+		a.setPhase("ready", locale.Text("Настройки применены; ожидается активное окно источника", "Settings applied; waiting for the source window to become active"))
+	}
 	committed = true
 	if persist {
-		if err = config.Save(a.configPath, a.cfg); err != nil {
+		if err = config.Save(a.configPath, a.profileForDisk()); err != nil {
 			a.unsaved = true
 			return &AppliedSettingsError{Err: err}
 		}
 		a.unsaved = false
-	} else {
+	} else if automatic.handle == 0 {
 		a.unsaved = next != loaded
 	}
 	a.record("settings_applied", map[string]any{"mode": next.Mode, "transfer": next.Capture.Transfer, "preset": next.Preset, "format": next.Aspect.Method, "format_enabled": next.Aspect.Enabled})

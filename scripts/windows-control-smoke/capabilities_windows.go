@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 )
 
 func evidence(s snapshot, hwnd uintptr) (mutationEvidence, error) {
@@ -36,7 +37,7 @@ func rejectedGPU(p *peer, target source, hwnd uintptr, desired map[string]any, b
 		return err
 	}
 	gpu := cloneMap(desired)
-	gpu["capture"] = map[string]any{"transfer": "gpu"}
+	gpu["capture"] = captureChoice("gpu")
 	reply, err := p.requestRaw("apply", map[string]any{"config": gpu, "source": target, "expected_emergency_sequence": before.EmergencySequence})
 	if err != nil {
 		return err
@@ -130,4 +131,43 @@ func runCapabilitiesCase(p *peer, target source, hwnd uintptr, original rect, in
 	// No foreground or input injection: this case qualifies Open/Apply/state
 	// and native RECT. Visible Full/bypass pixels use the separate input case.
 	return stopAndQuit(p, target, hwnd, original, applied)
+}
+
+// Exercise the exact same CPU + resize request before opting in. Rejections
+// caused by an invalid profile, a stale selector or source loss are not proof.
+func rejectUnapprovedCapture(p *peer, target source, hwnd uintptr, initial snapshot, approved map[string]any) error {
+	old, err := evidence(initial, hwnd)
+	if err != nil {
+		return err
+	}
+	for _, omitted := range []bool{true, false} {
+		cfg := cloneMap(approved)
+		capture := cfg["capture"].(map[string]any)
+		if omitted {
+			delete(capture, "allow_window_capture")
+		} else {
+			capture["allow_window_capture"] = false
+		}
+		reply, err := p.requestRaw("apply", map[string]any{"config": cfg, "source": target, "expected_config": initial.Config, "expected_emergency_sequence": initial.EmergencySequence})
+		if err != nil {
+			return err
+		}
+		var failure backendFailure
+		if reply.OK || json.Unmarshal(reply.Error, &failure) != nil || failure.Code != "apply_failed" || failure.Applied || failure.Unsaved {
+			return fmt.Errorf("expected a capture refusal before consent, got %s", reply.Error)
+		}
+		state, err := decodeSnapshot(reply.Result)
+		if err != nil {
+			return err
+		}
+		next, err := evidence(state, hwnd)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(old, next) || state.Source != nil || state.Runtime.SurfaceVisible || state.Runtime.EffectActive || state.Runtime.Backend != "" || state.Runtime.Compatibility.State != "unknown" {
+			return errors.New("unapproved capture changed source, backend, configuration or geometry")
+		}
+		emit("unapproved_capture_rejected", map[string]any{"consent_field_omitted": omitted, "failure": failure})
+	}
+	return nil
 }

@@ -1,15 +1,55 @@
-LumaTape · Windows x64 · Preview
+LumaTape · Windows x64
 English · Русский: START-HERE.txt
 
 First launch
 1. Install LumaTape with LumaTape_<version>_x64-setup.exe.
    For a portable copy, extract the entire ZIP and open lumatape.exe;
    keep the engine folder and all its files beside it.
-2. Open a game in windowed or borderless mode.
-3. Left-click the LumaTape icon by the Windows clock to open settings.
-   Right-click it for quick actions.
-4. Under Game, select a window and effect, then Turn on, and return to the game.
-   Try VHS Tape for a first look.
+2. In-game is the default. Start a game with the LumaTape module as usual.
+   The effect starts automatically. New profiles use VHS Tape.
+   Without a module, LumaTape waits for a compatible game and leaves capture off.
+
+OpenGL, Direct3D 9 and 11, x64
+The installer and ZIP include add-ons/LumaTape.addon64 and add-ons/README.en.md.
+The default installation folder for the add-on is %LOCALAPPDATA%\LumaTape\add-ons.
+Set up ReShade with full add-on support once per game. For a new profile,
+set the full path to the shared add-ons folder.
+Using this build of ReShade in online games can get your account banned.
+
+Curved CRT and 4:3 in games
+Select Game → Screen shape → Curved CRT. Under Screen, select Fit 4:3
+or Crop 4:3. This changes only the frame. The Windows pointer may miss
+buttons. Close all games before updating LumaTape in place. Each game
+using the shared folder loads the new module on its next start.
+
+Other windows, test scene and custom effects
+Open settings from the tray and select Performance → Windows capture.
+LumaTape remembers your choice.
+
+Active window includes ordinary apps. To keep the effect on one game, choose
+its name under Game. LumaTape stays with that window while it controls window
+size or display resolution. Turn off pauses automatic activation until you
+turn it back on or restart. Ctrl+Shift+0 also disables it on future launches.
+
+To change games or effects, click the LumaTape icon by the Windows clock.
+Under Game, select a window and effect. If the effect is off, click Turn on
+and return to the game. Right-click the icon for quick actions.
+
+If the game has no borderless mode, run it in a window, select it under
+Game and click Go fullscreen. Restore window brings back the frame and position.
+If you changed the window size or display resolution, click Restore first.
+Window capture works with DirectX, OpenGL and Vulkan without modifying the game.
+If the effect disappears in exclusive fullscreen, switch to borderless mode.
+See docs/WINDOWS_VALIDATION.en.md for tests.
+
+Launch with Vulkan (builds with the Vulkan layer)
+Use this only with offline, single-player x64 SDR games that allow third-party
+layers and have no anti-cheat or other protection. Right-click the tray icon,
+choose Tools → Launch with Vulkan… and select the trusted game executable.
+This option supports Vulkan games and Direct3D 9 or 11 games already using DXVK.
+For some Unity and Unreal Engine games, LumaTape can request Vulkan with your
+consent. Exclusive fullscreen is not guaranteed.
+Keep Active window, In-game processing and a built-in effect. See docs/README.en.md for details.
 
 Launching LumaTape again opens settings in the existing instance.
 Closing settings normally leaves the effect running.
@@ -23,9 +63,10 @@ made by LumaTape. Quit closes the application.
 New-profile shortcuts:
   Ctrl+Shift+9: turn the effect on / off.
   Ctrl+Shift+0: emergency off and restore.
-Existing shortcuts are preserved; see them under More → Hotkeys.
+Existing profiles keep their preset and shortcuts. Check More → Hotkeys
+for the shortcuts in your profile.
 
-Make the window 4:3
+Make the window 4:3 with Windows capture
 Under Screen, choose Make window 4:3. LumaTape resizes the window once,
 without changing Windows resolution. If the game stretches the image,
 select 4:3 in the game too. Restore undoes LumaTape's changes.
@@ -34,7 +75,7 @@ Choose Keep within 15 seconds or Revert. Closing settings during confirmation ca
 resolution change and turns the effect off.
 
 Try it without a game
-Under Game, click Test scene and select the window that opens.
+Under Game, click Test scene and switch to its window.
 F11 or Alt+Enter makes it fullscreen; Escape returns it to a window.
 
 Add your own effect
@@ -54,10 +95,10 @@ Settings and limitations: docs/README.en.md.
 Report a problem: https://github.com/aiwaki/lumatape/issues
 
 Compatibility
-Windows 10 version 2004 or later, x64, OpenGL 3.3, SDR.
-Games must run in windowed or borderless mode; HDR and exclusive fullscreen
-are unsupported. Settings need Microsoft Edge WebView2 Runtime: the installer
+Windows 10 version 2004 or later, x64, OpenGL 3.3.
+Windows capture needs windowed or borderless mode. Full detects Windows HDR.
+HDR support is experimental.
+Settings need Microsoft Edge WebView2 Runtime. The installer
 downloads it if needed; portable ZIP users should install it separately.
 Development tools are not required to run the app.
-This is a preview. Frame pacing on physical GPUs and compatibility with
-individual games still need testing.
+Compatibility and frame pacing depend on the game, GPU and display mode.

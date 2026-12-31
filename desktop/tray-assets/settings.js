@@ -1,6 +1,6 @@
 import {strings} from './labels.mjs';
 import {setupSample} from './sample.mjs';
-import {remainingSeconds, selected, plainLabel, settingGroups, formatSummary, bindPower, confirmationAllows, nextTab, performanceView, RequestGate} from './settings-model.mjs';
+import {remainingSeconds, sourceHint, sourceOptions, selected, plainLabel, settingGroups, formatSummary, windowControls, bindChoice, bindCommand, commandContext, bindPower, confirmationAllows, decisionToken, nextTab, performanceView, backendLabel, RequestGate} from './settings-model.mjs';
 const $ = id => document.getElementById(id);
 const setText = (element, value) => { if (element.textContent !== value) element.textContent = value; };
 const params = new URLSearchParams(location.search);
@@ -34,7 +34,11 @@ tabs.forEach((tab, index) => {
 for (const shortcut of document.querySelectorAll('[data-goto]')) {
  shortcut.addEventListener('click', () => {
   activateTab($('tab-' + shortcut.dataset.goto), true);
-  if (shortcut.id === 'format-tip') ($('source').disabled ? $('refresh') : $('source')).focus();
+  if (shortcut.id === 'module-help') {
+   $('addon-guide').open = true;
+   $('addon-guide').querySelector('summary').focus();
+  }
+  if (shortcut.id === 'format-tip' || shortcut.id === 'pick-for-capture') ($('source').disabled ? $('refresh') : $('source')).focus();
  });
 }
 const t = key => strings[language][key];
@@ -74,8 +78,9 @@ function countdown() {
  $('keep').disabled = !remaining || !!gate.pending || !!data?.busy;
 }
 function renderPerformance(runtime, selection) {
- const {sample, live, backend, cap, fps, fallback, gpuUnavailable} = performanceView(runtime);
- const names = {'full-gpu':'GPU','full-compatibility':'CPU','lightweight':'Lightweight'};
+ const inGame = selection?.id === 'model:backend:full-direct';
+ const {sample, live, backend, cap, fps, fallback, gpuUnavailable, direct} = performanceView(runtime, inGame);
+ const name = backendLabel(backend, strings[language]);
  const unit = (value, suffix, digits = 1) => Number.isFinite(value)
   ? value.toLocaleString(language, {minimumFractionDigits:digits, maximumFractionDigits:digits}) + '\u00a0' + t(suffix)
   : '—';
@@ -87,15 +92,23 @@ function renderPerformance(runtime, selection) {
  const pacing = sample?.pacing === 'timer' ? t('timer') : sample?.pacing === 'vsync' ? 'VSync' : '';
  const overlay = selection?.id === 'model:backend:overlay';
  const automatic = selection?.id === 'model:backend:full-auto';
- const hint = overlay ? t('lightweight') :
+ $('addon-info').hidden = !inGame || !data.bundled_addon;
+ $('addon-guide').hidden = direct;
+ if (direct || $('addon-info').hidden) $('addon-guide').open = false;
+ $('module-help').hidden = $('addon-info').hidden || direct;
+ const hint = inGame ? t('directMode')
+  : direct ? '' : overlay ? t('lightweight') :
   runtime.gpu?.state === 'unavailable' && runtime.compatibility?.state === 'unavailable' ? runtime.gpu.reason :
   automatic && fallback ? t('fallback') :
-  gpuUnavailable && selection?.id === 'model:backend:full-gpu' ? t('gpuMissing') : '';
+  gpuUnavailable && selection?.id === 'model:backend:full-gpu' ? t('gpuMissing') : automatic ? t('captureAuto') : '';
+ $('readout').hidden = inGame && !sample;
+ $('rate-help').hidden = inGame;
+ setText($('speed-label'), t(sample ? 'frameRate' : 'processing'));
  setText($('backend-status'), hint || '');
  setText($('rate-status'), status);
  setText($('fresh-fps'), unit(sample?.fresh_frame_fps, 'fps'));
  setText($('present-fps'), unit(sample?.present_fps, 'fps'));
- setText($('measurement'), [names[backend], display, pacing].filter(Boolean).join(' · '));
+ setText($('measurement'), [name, display, pacing].filter(Boolean).join(' · '));
  const gaps = Number.isFinite(sample?.fresh_interval_p95_ms) && Number.isFinite(sample?.fresh_interval_max_ms);
  setText($('gaps'), gaps ? t('p95') + ' ' + unit(sample.fresh_interval_p95_ms, 'ms') + ' · ' + t('max') + ' ' + unit(sample.fresh_interval_max_ms, 'ms') : '');
  const repeated = Number.isFinite(sample?.fresh_frame_fps) && sample.present_fps > 1.5 * sample.fresh_frame_fps;
@@ -107,9 +120,27 @@ function renderPerformance(runtime, selection) {
   $(key).parentElement.hidden = !Number.isFinite(ms);
   setText($(key), unit(ms, 'ms', 2));
  }
- const summary = sample ? [live ? t('current') : t('last'), names[backend], unit(fps, 'fps')].filter(Boolean).join(' · ')
-  : t('auto');
+ const summary = sample ? [live ? t('current') : t('last'), unit(fps, 'fps')].filter(Boolean).join(' · ')
+  : direct ? name : '';
  setText($('speed-summary'), summary);
+}
+function renderFraming(group, busy) {
+ if ($('scaling').dataset.mode !== (group ? 'game' : 'window')) {
+  $('framing').hidden = !group;
+  $('scaling').dataset.mode = group ? 'game' : 'window';
+  if (group) $('framing').after($('scaling'));
+  else $('screen').append($('scaling'));
+ }
+ if (!group) return;
+ const current = selected(group.entries);
+ for (const button of document.querySelectorAll('[data-frame]')) {
+  const entry = group.entries.find(e => e.id === 'model:framing:' + button.dataset.frame);
+  button.disabled = busy || !entry?.enabled;
+  button.setAttribute('aria-pressed', String(!!entry?.checked));
+  setText(button.firstElementChild, plainLabel(entry?.label));
+ }
+ const descriptions = {native:'frameOriginal',fit43:'frameFit',crop43:'frameCrop'};
+ setText($('frame-help'), t(descriptions[current?.id.split(':')[2]] || 'frameCustom'));
 }
 function render(next) {
  data = next; localize(next.language);
@@ -117,11 +148,21 @@ function render(next) {
  setText($('status'), gate.pending ? t('working') : plainLabel(model.status));
  $('status').dataset.state = runtime.phase === 'active' && runtime.effect_active && runtime.surface_visible
   ? 'active' : runtime.phase?.includes('error') ? 'error' : model.wants_off ? 'waiting' : 'off';
- renderPower(model, gate.pending || data.busy, t('turnOff'));
+ renderPower(model, gate.pending || data.busy || connectionError, t('turnOff'));
+ $('power').classList.toggle('pause', !!model.wants_off && !!model.automatic?.checked && runtime.phase === 'waiting-source' &&
+  !gate.pending && !data.busy && !connectionError && !model.confirmation_pending);
+ setText($('testcard'), model.testcard_label || t('testcard'));
  const hasSource = !!selected(model.sources);
- setText($('source-help'), sceneRequested ? t('sceneHelp') : hasSource ? '' : t('selectHelp'));
- options($('source'), model.sources, !selected(model.sources)); options($('effect'), model.effects); options($('shape'), groups.shape?.entries); options($('backend'), groups.backend?.entries);
+ $('source-help').classList.toggle('guidance', snapshot.config.capture?.transfer === 'direct' && runtime.phase !== 'active');
+ setText($('source-help'), sourceHint(next, sceneRequested, strings[language]));
+ options($('source'), sourceOptions(model), !hasSource && !model.automatic?.checked); options($('effect'), model.effects); options($('shape'), groups.shape?.entries); options($('backend'), groups.backend?.entries);
  const backend = selected(groups.backend?.entries);
+ const inGame = backend?.id === 'model:backend:full-direct';
+ options($('quick-backend'), groups.backend?.entries);
+ const convex = selected(groups.shape?.entries)?.id === 'model:shape:convex';
+ $('cursor-note').hidden = !inGame || !convex;
+ $('pick-for-capture').hidden = !inGame || !convex || !model.automatic?.checked;
+ renderFraming(inGame && groups.framing, !!gate.pending || !!data.busy || !!model.confirmation_pending);
  sample.update(selected(model.effects), selected(groups.shape?.entries), backend?.id === 'model:backend:overlay');
 
  for (const group of groups.extra) {
@@ -133,11 +174,12 @@ function render(next) {
    const name = document.createElement('span'); name.textContent = group.label;
    const choice = document.createElement('span'); choice.className = 'choice';
    select = document.createElement('select'); select.id = `extra-${key}`;
-   select.addEventListener('change', () => action(select.value));
+   bindChoice(select, action, context, restoreChoice);
    choice.append(select); label.append(name, choice); extras.append(label);
    const help = document.createElement('p'); help.className = 'help'; help.id = `help-${key}`; extras.append(help);
   }
   options(select, group.entries);
+  setText(select.closest('label').firstElementChild, group.label);
   const help = $(`help-${key}`);
   const hints = group.entries.filter(e => e.checked === null).map(e => plainLabel(e.label));
   if (key === 'hotkeys' && hints.length) {
@@ -165,28 +207,38 @@ function render(next) {
   button.disabled = !!gate.pending || !!data.busy || (!!model.confirmation_pending && !confirmationAllows(button.dataset.action)) || (entry ? !entry.enabled : false);
  }
  $('refresh').disabled = !!gate.pending || !!data.busy || !!model.confirmation_pending;
- const canRestore = snapshot.config.aspect.enabled || runtime.format_active;
+ const {fullscreen, owned, active, format:canRestore, help} = windowControls(data, strings[language]);
+ for (const button of document.querySelectorAll('.fullscreen')) {
+  button.hidden = !fullscreen;
+  button.disabled = !fullscreen?.enabled || !!gate.pending || !!data.busy || !!model.confirmation_pending;
+  button.dataset.command = fullscreen?.id || '';
+  setText(button, plainLabel(fullscreen?.label));
+ }
  $('original').hidden = !canRestore;
- $('window43').hidden = !hasSource || (runtime.format_active && snapshot.config.aspect.method === 'window');
- $('window-help').hidden = !hasSource;
+ $('window43').hidden = inGame || owned || !hasSource || (runtime.format_active && snapshot.config.aspect.method === 'window');
+ $('system43').closest('details').hidden = inGame || owned;
+ $('capture-settings').hidden = !inGame;
+ setText($('window-help'), help);
  const quick = $('quick-format');
- quick.hidden = !canRestore && !hasSource;
+ quick.hidden = owned || (!canRestore && (inGame || !hasSource));
  quick.disabled = canRestore ? $('original').disabled : $('window43').disabled;
  quick.dataset.command = canRestore ? 'model:format:off' : 'model:format:window';
  setText(quick, t(canRestore ? 'original' : 'quick43'));
- setText($('format-label'), t(hasSource ? 'screen' : 'format'));
+ setText($('format-label'), t(inGame && groups.framing && !owned ? 'framing' : hasSource || owned ? 'screen' : 'format'));
  $('autostart').checked = !!data.autostart.enabled; $('autostart').disabled = !!gate.pending || !!data.busy || !!model.confirmation_pending || !data.autostart.can_toggle;
  setText($('autostart-help'), data.autostart.reason || '');
  renderPerformance(runtime, backend);
  const client = runtime.source_client;
  $('format-tip').hidden = hasSource;
- $('format-status').hidden = !hasSource && !snapshot.config.aspect.enabled;
+ $('format-status').hidden = !hasSource && !canRestore && !owned;
  const summary = formatSummary(snapshot, hasSource, strings[language]);
  const changed = snapshot.config.aspect.enabled && snapshot.config.aspect.method === 'window' && !runtime.format_active;
  const reason = runtime.format_reason || (changed ? t('formatChanged') : '');
  setText($('format-status'), reason ? summary + ' · ' + reason : summary);
- const actualWindow = hasSource && (!canRestore || (runtime.format_active && snapshot.config.aspect.method === 'window'));
- setText($('format-summary'), actualWindow && client?.width && client.height ? client.width + ' × ' + client.height : summary);
+ const actualWindow = hasSource && !active && !owned && (!canRestore || (runtime.format_active && snapshot.config.aspect.method === 'window'));
+ const frame = inGame && !owned && groups.framing;
+ setText($('format-summary'), frame ? plainLabel(selected(frame.entries)?.label || t('customFrame')) :
+   actualWindow && client?.width && client.height ? client.width + ' × ' + client.height : summary);
  renderError();
  const newDeadline = snapshot.confirmation_deadline;
  $('confirmation').hidden = !newDeadline;
@@ -206,7 +258,7 @@ function render(next) {
 }
 let demoData;
 async function invoke(command, payload) {
- if (demo) { demoData ||= (await import('./preview.mjs')).fixture(language, params.get('sample')); return (await import('./preview.mjs')).invoke(demoData, command, payload); }
+ if (demo) { demoData ||= (await import('./preview.mjs')).fixture(language, params.get('sample') || 'direct'); return (await import('./preview.mjs')).invoke(demoData, command, payload); }
  if (!window.__TAURI__) throw new Error(t('notConnected'));
  return window.__TAURI__.core.invoke(command, payload);
 }
@@ -238,10 +290,10 @@ async function action(id) {
  const expectedSource = selected(data?.model?.sources)?.id || '';
  error(''); if (data) render(data);
  try {
-  await invoke('settings_action', {id, expectedSource, sequence:data?.model.emergency_sequence || 0, intentEpoch:data?.intent_epoch || 0, confirmationToken:id === 'confirm' ? deadline : null});
+  await invoke('settings_action', {id, expectedSource, sequence:data?.model.emergency_sequence || 0, intentEpoch:data?.intent_epoch || 0, confirmationToken:decisionToken(id, deadline)});
   if (!gate.currentAction(ticket)) return;
   if (id === 'testcard') sceneRequested = true;
-  if (id.startsWith('model:source:') || id === 'model:off') sceneRequested = false;
+  if (id.startsWith('model:source:') || id === 'model:follow' || id === 'model:off') sceneRequested = false;
  }
  catch(e) { if (gate.currentAction(ticket)) error(e); }
  finally {
@@ -255,14 +307,17 @@ async function action(id) {
   }
  }
 }
-for (const id of ['source','effect','shape','backend']) $(id).addEventListener('change', event => action(event.target.value));
-for (const button of document.querySelectorAll('[data-action]')) button.addEventListener('click', () => action(button.dataset.action));
+const context = () => commandContext(data);
+const restoreChoice = () => { if (data) render(data); };
+for (const id of ['source','effect','shape','backend','quick-backend']) bindChoice($(id), action, context, restoreChoice);
+for (const button of document.querySelectorAll('[data-frame]')) bindCommand(button, () => 'model:framing:' + button.dataset.frame, action, context);
+for (const button of document.querySelectorAll('[data-action]')) bindCommand(button, () => button.dataset.action, action, context);
 $('refresh').addEventListener('click', () => refresh(true));
-$('quick-format').addEventListener('click', () => action($('quick-format').dataset.command));
+for (const button of document.querySelectorAll('#quick-format, .fullscreen')) bindCommand(button, () => button.dataset.command, action, context);
 window.addEventListener('focus', () => { if (data && !deadline) refresh(true); });
-const renderPower = bindPower($('power'), action);
-$('keep').addEventListener('click', () => action('confirm'));
-$('revert').addEventListener('click', () => action('model:format:off'));
+const renderPower = bindPower($('power'), action, context);
+bindCommand($('keep'), () => 'confirm', action, context);
+bindCommand($('revert'), () => 'model:format:off', action, context);
 $('autostart').addEventListener('change', () => action('autostart'));
 localize(params.get('lang') || navigator.language);
 if (demo) { $('demo').hidden = false; $('demo').textContent = t('demo'); }

@@ -29,3 +29,7 @@ for name in amber-crt cold-bleed; do
     sips -s format png "$out/custom-$name.ppm" --out "$out/custom-$name.png" >/dev/null
 done
 echo "A/B readback images: $out/custom-amber-crt.png and $out/custom-cold-bleed.png"
+
+xcrun clang -std=c11 -O2 -Wall -Wextra -Werror scripts/validate-hdr-macos.c -framework OpenGL -lm -o "$out/validate-hdr"
+"$out/validate-hdr" "$out/identity.frag" > "$out/hdr-results.txt" 2>&1 || { cat "$out/hdr-results.txt"; exit 1; }
+cat "$out/hdr-results.txt"

@@ -9,8 +9,9 @@ import (
 )
 
 type captureOptions struct {
-	Transfer  string `json:"transfer"`
-	GPUPacing string `json:"gpu_pacing,omitempty"`
+	FullscreenResume bool   `json:"fullscreen_resume,omitempty"`
+	Transfer         string `json:"transfer"`
+	GPUPacing        string `json:"gpu_pacing,omitempty"`
 }
 
 func captureHealthOptions(testCase, transfer, pacing string) (captureOptions, error) {
@@ -40,12 +41,13 @@ func (o captureOptions) engineArgs() []string {
 }
 
 type captureContext struct {
-	WGCIntervalUS    int32  `json:"wgc_interval_us"`
-	WGCSystemDefault bool   `json:"wgc_system_default,omitempty"`
-	Backend          string `json:"backend"`
-	Pacing           string `json:"pacing"`
-	RefreshHz        uint32 `json:"refresh_hz"`
-	CPUCapFPS        uint32 `json:"cpu_cap_fps,omitempty"` // Reject older engines with a fixed CPU cap.
+	HDRWhite         float32 `json:"hdr_scrgb_white,omitempty"`
+	WGCIntervalUS    int32   `json:"wgc_interval_us"`
+	WGCSystemDefault bool    `json:"wgc_system_default,omitempty"`
+	Backend          string  `json:"backend"`
+	Pacing           string  `json:"pacing"`
+	RefreshHz        uint32  `json:"refresh_hz"`
+	CPUCapFPS        uint32  `json:"cpu_cap_fps,omitempty"` // Reject older engines with a fixed CPU cap.
 }
 
 type captureRates struct {

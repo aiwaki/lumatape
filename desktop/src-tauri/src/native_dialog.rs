@@ -17,8 +17,18 @@ pub fn confirm(title: &str, message: &str) -> Result<bool, String> {
     platform::message_box(title, message, false, true)
 }
 
+#[derive(Clone, Copy)]
+enum Picker {
+    Shader,
+    VulkanGame,
+}
+
 pub fn pick_shader_file() -> Result<Option<PathBuf>, String> {
-    platform::pick_shader_file()
+    platform::pick_file(Picker::Shader)
+}
+
+pub fn pick_vulkan_game() -> Result<Option<PathBuf>, String> {
+    platform::pick_file(Picker::VulkanGame)
 }
 
 pub fn write_clipboard(text: &str) -> Result<(), String> {
@@ -79,7 +89,7 @@ mod platform {
     pub(super) fn message_box(_: &str, _: &str, _: bool, _: bool) -> Result<bool, String> {
         Err(unavailable())
     }
-    pub(super) fn pick_shader_file() -> Result<Option<PathBuf>, String> {
+    pub(super) fn pick_file(_: super::Picker) -> Result<Option<PathBuf>, String> {
         Err(unavailable())
     }
     pub(super) fn write_clipboard(_: &str) -> Result<(), String> {
@@ -89,7 +99,7 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use super::{clipboard_utf16, terminated_utf16, PathBuf};
+    use super::{clipboard_utf16, terminated_utf16, PathBuf, Picker};
     use std::{
         ffi::{c_void, OsString},
         os::windows::ffi::OsStringExt,
@@ -337,7 +347,7 @@ mod platform {
         set_file_name: usize,
         get_file_name: usize,
         set_title: unsafe extern "system" fn(Handle, *const u16) -> Hresult,
-        set_ok_button_label: usize,
+        set_ok_button_label: unsafe extern "system" fn(Handle, *const u16) -> Hresult,
         set_file_name_label: usize,
         get_result: unsafe extern "system" fn(Handle, *mut Handle) -> Hresult,
     }
@@ -378,11 +388,11 @@ mod platform {
         }
     }
 
-    pub(super) fn pick_shader_file() -> Result<Option<PathBuf>, String> {
+    pub(super) fn pick_file(kind: Picker) -> Result<Option<PathBuf>, String> {
         // Do not assume a Tokio worker's COM apartment: use our own STA thread.
         std::thread::Builder::new()
             .name("lumatape-file-picker".into())
-            .spawn(pick_on_sta)
+            .spawn(move || pick_on_sta(kind))
             .map_err(|error| format!("native_picker_thread: {error}"))?
             .join()
             .map_err(|_| {
@@ -394,7 +404,8 @@ mod platform {
             })?
     }
 
-    fn pick_on_sta() -> Result<Option<PathBuf>, String> {
+    fn pick_on_sta(kind: Picker) -> Result<Option<PathBuf>, String> {
+        use crate::i18n::text;
         unsafe {
             // COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE.
             check_hr(CoInitializeEx(ptr::null_mut(), 0x2 | 0x4), "com_initialize")?;
@@ -419,18 +430,29 @@ mod platform {
             }
             let dialog = ComObject(raw_dialog);
             let table = dialog.vtable::<FileDialogVtable>();
-            let title = terminated_utf16(
-                crate::i18n::text("Добавить эффект LumaTape", "Add a LumaTape effect"),
-                256,
-            )?;
-            let name = terminated_utf16(
-                crate::i18n::text(
-                    "Эффекты LumaTape (*.lumatape.glsl; *.glsl)",
-                    "LumaTape effects (*.lumatape.glsl; *.glsl)",
+            let (title, name, pattern, extension) = match kind {
+                Picker::Shader => (
+                    text("Добавить эффект LumaTape", "Add a LumaTape effect"),
+                    text(
+                        "Эффекты LumaTape (*.lumatape.glsl; *.glsl)",
+                        "LumaTape effects (*.lumatape.glsl; *.glsl)",
+                    ),
+                    "*.lumatape.glsl;*.glsl",
+                    "glsl",
                 ),
-                256,
-            )?;
-            let pattern = terminated_utf16("*.lumatape.glsl;*.glsl", 256)?;
+                Picker::VulkanGame => (
+                    text(
+                        "Выберите одиночную игру без античита, которая разрешает графические слои",
+                        "Choose a trusted offline game that allows graphics layers and has no anti-cheat",
+                    ),
+                    text("Игра x64 (*.exe)", "64-bit game (*.exe)"),
+                    "*.exe",
+                    "exe",
+                ),
+            };
+            let title = terminated_utf16(title, 256)?;
+            let name = terminated_utf16(name, 256)?;
+            let pattern = terminated_utf16(pattern, 256)?;
             let filter = Filter {
                 name: name.as_ptr(),
                 pattern: pattern.as_ptr(),
@@ -449,6 +471,14 @@ mod platform {
             // DONTADDTORECENT; ensure single selection. Unlike OFN_NOCHANGEDIR,
             // this modern common-dialog flag actually preserves process CWD.
             options = (options | 0x8 | 0x40 | 0x800 | 0x1000 | 0x02000000) & !0x200;
+            if matches!(kind, Picker::VulkanGame) {
+                options |= 0x100000; // FOS_NODEREFERENCELINKS
+                let launch = terminated_utf16(text("Запустить", "Launch"), 64)?;
+                check_hr(
+                    (table.set_ok_button_label)(dialog.0, launch.as_ptr()),
+                    "picker_button",
+                )?;
+            }
             check_hr((table.set_options)(dialog.0, options), "picker_options")?;
             let result = (table.show)(dialog.0, ptr::null_mut());
             if result as u32 == 0x800704c7 {
@@ -503,12 +533,18 @@ mod platform {
             )));
             if !path
                 .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("glsl"))
+                .is_some_and(|value| value.eq_ignore_ascii_case(extension))
             {
-                return Err(crate::i18n::text(
-                    "native_picker_type: выберите файл .lumatape.glsl или .glsl",
-                    "native_picker_type: select a .lumatape.glsl or .glsl file",
-                )
+                return Err(match kind {
+                    Picker::Shader => text(
+                        "native_picker_type: выберите файл .lumatape.glsl или .glsl",
+                        "native_picker_type: select a .lumatape.glsl or .glsl file",
+                    ),
+                    Picker::VulkanGame => text(
+                        "Выберите файл игры с расширением .exe.",
+                        "Choose the game's .exe file.",
+                    ),
+                }
                 .into());
             }
             Ok(Some(path))
@@ -532,6 +568,10 @@ mod platform {
                 10 * slot
             );
             assert_eq!(std::mem::offset_of!(FileDialogVtable, set_title), 17 * slot);
+            assert_eq!(
+                std::mem::offset_of!(FileDialogVtable, set_ok_button_label),
+                18 * slot
+            );
             assert_eq!(
                 std::mem::offset_of!(FileDialogVtable, get_result),
                 20 * slot
@@ -580,6 +620,7 @@ mod tests {
         assert!(show_error("test", "test").is_err());
         assert!(confirm("test", "test").is_err());
         assert!(pick_shader_file().is_err());
+        assert!(pick_vulkan_game().is_err());
         assert!(write_clipboard("test").is_err());
     }
 }

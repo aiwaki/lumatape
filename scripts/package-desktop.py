@@ -12,15 +12,27 @@ from pathlib import Path, PurePosixPath
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE = ('lumatape-engine.exe', 'lumatape-watchdog.exe', 'lumatape-testcard.exe', 'glfw3.dll', 'lumatape_capture.dll')
 CAPTURE_EXPORTS = frozenset('vhs_capture_' + name for name in (
-    'abi_version', 'open', 'open_ex', 'get_stats', 'acquire', 'can_reuse_idle', 'interval_us', 'release', 'close'))
+    'abi_version', 'open', 'open_ex', 'open_color', 'begin_hdr', 'present_hdr',
+    'get_stats', 'acquire', 'can_reuse_idle', 'interval_us', 'release', 'close'))
 NATIVE_NOTICES = ('GLFW-LICENSE.md', 'Go-LICENSE.txt', 'cppwinrt-LICENSE.txt', 'MSVC-STL-LICENSE.txt')
+VULKAN_MANIFEST = 'VkLayer_lumatape.json'
+VULKAN_DLL = 'lumatape_vulkan.dll'
+# KhronosGroup/Vulkan-Headers v1.4.328, pinned alongside the archive in CMakeLists.txt.
+VULKAN_NOTICES = {
+    'Vulkan-Headers-LICENSE.md': 'ac24e5ea920e4318e4d02c4086ae51f53cfb03feed06c18df1019e7ada1ec7bc',
+    'Vulkan-Headers-Apache-2.0.txt': 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30',
+}
 
 
 def check_capture_abi(path):
-    """Read PE exports without loading code; reject outdated capture DLLs.
+    """The runtime can still open older ABI-v1 DLLs with reduced capabilities, but
+    new packages require idle reuse, GPU interval readback and the full HDR path.
+    """
+    return check_pe_exports(path, CAPTURE_EXPORTS)
 
-    The runtime can still open older ABI-v1 DLLs with reduced capabilities, but
-    new packages need both validated idle reuse and GPU interval readback.
+
+def check_pe_exports(path, required):
+    """Read PE exports without loading code.
 
     PE32+ layout: https://learn.microsoft.com/windows/win32/debug/pe-format
     This packaging check cannot replace executing the native ABI smoke test.
@@ -29,18 +41,18 @@ def check_capture_abi(path):
 
     def number(fmt, offset):
         if offset < 0 or offset + struct.calcsize(fmt) > len(data):
-            raise ValueError('Truncated capture PE export data')
+            raise ValueError(f'Truncated PE export data: {path.name}')
         return struct.unpack_from(fmt, data, offset)[0]
 
     pe = number('<I', 0x3c)
     if data[:2] != b'MZ' or data[pe:pe+4] != b'PE\0\0' or number('<H', pe+4) != 0x8664:
-        raise ValueError('Capture DLL must be Windows x64 PE')
+        raise ValueError(f'DLL must be Windows x64 PE: {path.name}')
     optional = pe + 24
     optional_size, section_count = number('<H', pe+20), number('<H', pe+6)
     if optional_size < 120 or number('<H', optional) != 0x20b or not 1 <= section_count <= 96:
-        raise ValueError('Invalid capture PE32+ header')
+        raise ValueError(f'Invalid PE32+ header: {path.name}')
     if number('<I', optional+108) < 1:
-        raise ValueError('Capture DLL has no export directory')
+        raise ValueError(f'DLL has no export directory: {path.name}')
     section_table = optional + optional_size
     headers_size = number('<I', optional+60)
 
@@ -53,12 +65,12 @@ def check_capture_abi(path):
             delta = rva - address
             if rva and 0 <= delta and delta + size <= raw_size and raw + delta + size <= len(data):
                 return raw + delta
-        raise ValueError('Capture export RVA is outside file-backed sections')
+        raise ValueError(f'Export RVA is outside file-backed sections: {path.name}')
 
     directory = file_offset(number('<I', optional+112), 40)
     function_count, name_count = number('<I', directory+20), number('<I', directory+24)
     if not 0 < name_count <= function_count <= 65536:
-        raise ValueError('Invalid capture export count')
+        raise ValueError(f'Invalid export count: {path.name}')
     functions = file_offset(number('<I', directory+28), function_count*4)
     names = file_offset(number('<I', directory+32), name_count*4)
     ordinals = file_offset(number('<I', directory+36), name_count*2)
@@ -66,7 +78,7 @@ def check_capture_abi(path):
     for index in range(name_count):
         ordinal = number('<H', ordinals+index*2)
         if ordinal >= function_count or not number('<I', functions+ordinal*4):
-            raise ValueError('Capture export has no valid function address')
+            raise ValueError(f'Export has no valid function address: {path.name}')
         name_rva = number('<I', names+index*4)
         # ABI names are short ASCII; never scan beyond mapped file data.
         name = bytearray()
@@ -76,25 +88,64 @@ def check_capture_abi(path):
                 break
             name.append(byte)
         else:
-            raise ValueError('Capture export name is not bounded')
+            raise ValueError(f'Export name is not bounded: {path.name}')
         exports.add(name.decode('ascii', errors='replace'))
-    missing = CAPTURE_EXPORTS - exports
+    missing = required - exports
     if missing:
-        raise ValueError('Capture DLL lacks required package ABI exports: ' + ', '.join(sorted(missing)))
+        raise ValueError(f'{path.name} lacks required package ABI exports: ' + ', '.join(sorted(missing)))
     return exports
 
 
-def copy_pe(src, dst, gui=False):
+def copy_pe(src, dst, gui=False, *, dll=None):
     data = src.read_bytes()
     if data[:2] != b'MZ' or len(data) < 64:
         raise ValueError(f'Invalid PE: {src.name}')
     offset = struct.unpack_from('<I', data, 0x3c)[0]
-    if data[offset:offset+4] != b'PE\0\0' or struct.unpack_from('<H', data, offset+4)[0] != 0x8664:
+    if offset + 24 + 70 > len(data) or data[offset:offset+4] != b'PE\0\0' or struct.unpack_from('<H', data, offset+4)[0] != 0x8664:
         raise ValueError(f'Expected Windows x64: {src.name}')
+    if dll is not None and bool(struct.unpack_from('<H', data, offset+22)[0] & 0x2000) != dll:
+        raise ValueError(f'Expected {"DLL" if dll else "EXE"}: {src.name}')
     if gui and struct.unpack_from('<H', data, offset+24+68)[0] != 2:
         raise ValueError(f'Expected Windows GUI subsystem: {src.name}')
     dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, dst)
+    dst.write_bytes(data)
+
+
+def stage_addon(stage, addon):
+    dest = stage / 'add-ons' / 'LumaTape.addon64'
+    copy_pe(addon, dest, dll=True)
+    check_pe_exports(dest, {'AddonInit', 'AddonUninit', 'NAME', 'DESCRIPTION'})
+    notice = 'ReShade-SDK-LICENSE.md'
+    data = (ROOT / 'third_party' / notice).read_bytes()
+    if hashlib.sha256(data).hexdigest() != '237ded5b8344f820113efab1e65e91e1f159d9202c5b4856606a0590d3ffdab0':
+        raise ValueError('Unexpected ReShade SDK license checksum')
+    (stage / 'licenses/native' / notice).write_bytes(data)
+    for guide in ('README.md', 'README.en.md'):
+        (dest.parent / guide).write_bytes((ROOT / 'native/addon' / guide).read_bytes())
+        # The portable archive stores module instructions alongside the add-on.
+        manual = stage / 'docs' / guide
+        manual.write_bytes(manual.read_bytes().replace(b'](../native/addon/', b'](../add-ons/'))
+
+
+def stage_vulkan(stage, layer, testcard):
+    if layer:
+        target = stage / 'engine/vulkan'
+        copy_pe(layer, target / VULKAN_DLL, dll=True)
+        check_pe_exports(target / VULKAN_DLL, {'vkNegotiateLoaderLayerInterfaceVersion'})
+        raw = (ROOT / 'native/vulkan' / VULKAN_MANIFEST).read_bytes()
+        entry = json.loads(raw).get('layer', {})
+        if (entry.get('name') != 'VK_LAYER_LUMATAPE_signal' or entry.get('type') != 'GLOBAL'
+                or entry.get('library_path') != '.\\' + VULKAN_DLL):
+            raise ValueError('Unexpected Vulkan layer manifest or DLL path')
+        (target / VULKAN_MANIFEST).write_bytes(raw)
+    if testcard:
+        copy_pe(testcard, stage / 'tools/lumatape_vulkan_testcard.exe', dll=False)
+    # Both targets include Vulkan-Headers. Never bundle the system loader or SDK.
+    for name, digest in VULKAN_NOTICES.items():
+        data = (ROOT / 'third_party' / name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f'Unexpected Vulkan-Headers license checksum: {name}')
+        (stage / 'licenses/native' / name).write_bytes(data)
 
 
 def check_rust_licenses(directory):
@@ -195,6 +246,13 @@ def package(args):
     output = (args.output or ROOT / 'dist' / f'lumatape-{args.version}-windows-x64').resolve()
     # Never let a caller replace input/source or put output inside a source tree.
     inputs = [args.shell.resolve(), args.engine.resolve(), args.licenses.resolve()]
+    testcard = getattr(args, 'd3d11_testcard', None)
+    testcard12 = getattr(args, 'd3d12_testcard', None)
+    api_card = getattr(args, 'api_testcard', None)
+    vulkan_layer = getattr(args, 'vulkan_layer', None)
+    vulkan_testcard = getattr(args, 'vulkan_testcard', None)
+    addon = getattr(args, 'addon', None)
+    inputs.extend(p.resolve() for p in (testcard, testcard12, api_card, vulkan_layer, vulkan_testcard, addon) if p)
     if output == ROOT or output in ROOT.parents or any(output == p or output in p.parents or p in output.parents for p in inputs):
         raise ValueError('Output must not overlap source or inputs')
     if output.parent != ROOT / 'dist':
@@ -206,15 +264,32 @@ def package(args):
         copy_pe(args.shell, stage / 'lumatape.exe', gui=True)
         for name in ENGINE:
             copy_pe(args.engine / name, stage / 'engine' / name, gui=name in ('lumatape-engine.exe','lumatape-testcard.exe'))
+        if testcard:
+            copy_pe(testcard, stage / 'tools' / 'lumatape_d3d11_testcard.exe', dll=False)
+        if testcard12:
+            copy_pe(testcard12, stage / 'tools' / 'lumatape_d3d12_testcard.exe', dll=False)
+        if api_card:
+            copy_pe(api_card, stage / 'tools' / 'lumatape_api_testcard.exe', dll=False)
         copy_support_files(stage, args.licenses)
+        if addon:
+            stage_addon(stage, addon)
+        if vulkan_layer or vulkan_testcard:
+            stage_vulkan(stage, vulkan_layer, vulkan_testcard)
         status = dict(product='LumaTape', version=args.version, revision=args.revision, build_time=args.build_time,
-                      qualification='UNQUALIFIED', backend='Windows SDR windowed/borderless',
+                      qualification='UNQUALIFIED', backend='In-game by default, cooperative D3D11/D3D12 in integrated games, opt-in Windows capture (windowed/borderless SDR, experimental HDR scRGB)',
+                      reshade_addon=bool(addon),
+                      d3d11_testcard=bool(testcard), d3d12_testcard=bool(testcard12), api_testcard=bool(api_card),
+                      vulkan_layer=bool(vulkan_layer), vulkan_testcard=bool(vulkan_testcard),
                       update_channel=update_channel,
                       updater=('unconfigured; no automatic network access' if update_channel == 'unconfigured'
                                else 'configured; signed update checks enabled; in-place installation disabled for this portable ZIP'),
                       webview2='required for settings; install Microsoft Edge WebView2 Runtime separately for this portable ZIP',
                       interface='Tauri native tray and on-demand local settings; no settings window at first launch',
                       physical_gpu='not verified', instructions='docs/WINDOWS_VALIDATION.md')
+        if addon:
+            status['backend'] += ', experimental x64 OpenGL/D3D9/D3D11 add-on for ReShade (runtime not bundled)'
+        if vulkan_layer:
+            status['backend'] += ', experimental explicit Vulkan layer (SDR)'
         (stage / 'BUILD-STATUS.json').write_text(json.dumps(status, ensure_ascii=False, indent=2)+'\n', encoding='utf-8', newline='\n')
         files = sorted(p for p in stage.rglob('*') if p.is_file())
         records = [dict(name=p.relative_to(stage).as_posix(), sha256=hashlib.sha256(p.read_bytes()).hexdigest(), size=p.stat().st_size) for p in files]
@@ -251,6 +326,12 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--shell', type=Path, required=True)
     parser.add_argument('--engine', type=Path, required=True)
+    parser.add_argument('--d3d11-testcard', type=Path, help='Optional x64 DXGI verification scene for preview packages')
+    parser.add_argument('--d3d12-testcard', type=Path, help='Optional x64 D3D12 verification scene')
+    parser.add_argument('--api-testcard', type=Path, help='Optional windowed graphics API compatibility scene')
+    parser.add_argument('--addon', type=Path, help='Optional LumaTape.addon64 for ReShade, without the runtime')
+    parser.add_argument('--vulkan-layer', type=Path, help='Optional x64 Vulkan layer DLL for selected game launches')
+    parser.add_argument('--vulkan-testcard', type=Path, help='Optional x64 Vulkan verification scene')
     parser.add_argument('--licenses', type=Path, required=True)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--version', default='0.3.0')

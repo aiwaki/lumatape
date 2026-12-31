@@ -10,8 +10,8 @@ import (
 const intervalVariable = "LUMATAPE_WGC_INTERVAL"
 
 type captureRun struct {
-	name               string
-	system, timer, cpu bool
+	name                           string
+	system, timer, cpu, fullscreen bool
 }
 
 var comparisonRuns = [...]captureRun{
@@ -46,6 +46,7 @@ func (r captureRun) environment(parent []string) []string {
 // This whitelist is the only shareable output. The private control trace
 // contains the user's source catalogue, including other window titles.
 type comparisonRow struct {
+	HDRWhite                     float32 `json:"HDRWhite,omitempty"`
 	Run, Stage, Pacing           string
 	DisplayHz                    uint32
 	WgcUs                        int32
@@ -90,7 +91,7 @@ func (r captureRun) rows(data []byte) ([]comparisonRow, error) {
 			}
 		}
 		tenth := func(v float64) float64 { return math.Round(v*10) / 10 }
-		rows = append(rows, comparisonRow{Run: r.name, Stage: stage.name, DisplayHz: c.RefreshHz, Pacing: c.Pacing, WgcUs: c.WGCIntervalUS,
+		rows = append(rows, comparisonRow{HDRWhite: c.HDRWhite, Run: r.name, Stage: stage.name, DisplayHz: c.RefreshHz, Pacing: c.Pacing, WgcUs: c.WGCIntervalUS,
 			Paints: tenth(*s.Paints), Fresh: tenth(*s.Fresh), Presented: tenth(*s.Presented), AcquireMs: *s.Acquire, ReleaseMs: *s.Release, SwapMs: *s.Swap,
 			P95ms: s.P95, MaxGapMs: s.Gap})
 	}

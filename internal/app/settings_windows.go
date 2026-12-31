@@ -92,7 +92,7 @@ func (a *application) openSettings() {
 	button(uiFormat, locale.Text("&Формат / клавиши", "&Format / hotkeys"), 165, 14, 158, 0)
 	button(uiEffects, locale.Text("&Эффекты", "&Effects"), 330, 14, 110, 0)
 	button(uiDiagnostics, locale.Text("&Диагностика", "&Diagnostics"), 447, 14, 145, 0)
-	label(locale.Text("LumaTape · SDR · оконные игры и borderless", "LumaTape · SDR · windowed and borderless games"), 18, 54, 410, 24, 0)
+	label(locale.Text("LumaTape · оконные игры и режим без рамки", "LumaTape · windowed and borderless games"), 18, 54, 410, 24, 0)
 	combo(uiSource, locale.Text("Окно / монитор", "Window / monitor"), 92, 1)
 	button(uiRefresh, locale.Text("Обновить окна", "Refresh windows"), 270, 120, 153, 1)
 	combo(uiBackend, locale.Text("Обработка", "Processing"), 170, 1)
@@ -324,7 +324,7 @@ func (a *application) readSettings() (config.Config, *win32.Window, error) {
 
 func (a *application) settingsDiagnostic() string {
 	status := a.RuntimeStatus()
-	data := map[string]any{"build": diagnostics.BuildInfo(), "runtime": status, "config": map[string]any{"mode": a.cfg.Mode, "transfer": a.cfg.Capture.Transfer, "preset": a.cfg.Preset, "screen": a.cfg.Screen, "aspect": a.cfg.Aspect, "input": a.cfg.InputMode, "enabled": a.cfg.Enabled, "intensity": a.cfg.Effects.Intensity}, "hotkeys": map[string]any{"registered": a.tray.HotkeysRegistered(), "toggle_received": a.tray.LastToggle, "emergency_received": a.tray.LastEmergency}, "metrics": map[string]any{"cpu_submission_ms": a.cpuMS, "frame_age_ms": a.ageMS, "transfer": a.transferStats, "transfer_valid": a.transferMetricsValid, "rendered_frames": a.frameCount}}
+	data := map[string]any{"build": diagnostics.BuildInfo(), "runtime": status, "config": map[string]any{"mode": a.cfg.Mode, "transfer": a.cfg.Capture.Transfer, "preset": a.cfg.Preset, "screen": a.cfg.Screen, "aspect": a.cfg.Aspect, "input": a.cfg.InputMode, "enabled": a.cfg.Enabled, "auto_window": a.cfg.AutoWindow, "auto_paused": a.automatic.paused, "intensity": a.cfg.Effects.Intensity}, "hotkeys": map[string]any{"registered": a.tray.HotkeysRegistered(), "toggle_received": a.tray.LastToggle, "emergency_received": a.tray.LastEmergency}, "metrics": map[string]any{"cpu_submission_ms": a.cpuMS, "frame_age_ms": a.ageMS, "transfer": a.transferStats, "transfer_valid": a.transferMetricsValid, "rendered_frames": a.frameCount}}
 	if a.lastPointerFailure != "" {
 		data["pointer_failure"] = map[string]any{"time": a.lastPointerFailureAt, "message": a.lastPointerFailure}
 	}

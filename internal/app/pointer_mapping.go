@@ -10,7 +10,7 @@ import (
 // warp cannot describe where its interactive content went.
 func projectedPointerMap(c config.Config, p presentation, source geometry.Size, coordinates string, frameTime float64) (geometry.PointerMap, bool) {
 	e, screen := c.Effective(), c.EffectiveScreen()
-	if c.Mode != "full" || c.Target.Kind != "window" || !c.Enabled || e.Intensity <= 0 ||
+	if !windowCaptureAllowed(c, false) || c.Target.Kind != "window" || !c.Enabled || e.Intensity <= 0 ||
 		screen.Shape != config.ShapeConvex || screen.Curvature <= 0 ||
 		(c.Shader.ID != "" && coordinates != "preserve") {
 		return geometry.PointerMap{}, false

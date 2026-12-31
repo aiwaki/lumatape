@@ -56,3 +56,46 @@ func TestSourceWindowEligibility(t *testing.T) {
 		})
 	}
 }
+
+func TestAutomaticForegroundWindowEligibility(t *testing.T) {
+	for _, tc := range []struct {
+		class, image string
+		allowed      bool
+	}{
+		{"Chrome_WidgetWin_1", "chrome.exe", true},
+		{"MozillaWindowClass", "firefox.exe", true},
+		{"CabinetWClass", "EXPLORER.EXE", true},
+		{"LumaTape.Native.TestCard", "lumatape-testcard.exe", true},
+		{"SDL_app", "an_old_game.exe", true},
+		{"Unknown", "any-app.exe", true},
+		{"Unknown", "", false},
+		{"Unknown", "Explorer.exe", false},
+		{"Unknown", "LumaTape.exe", false},
+		{"Unknown", "TextInputHost.exe", false},
+		{"Unknown", "ShellExperienceHost.exe", false},
+		{"Unknown", "StartMenuExperienceHost.exe", false},
+		{"#32770", "chrome.exe", false},
+		{"TaskSwitcherWnd", "shell.exe", false},
+		{"Progman", "game.exe", false},
+		{"LumaTape.Control", "game.exe", false},
+	} {
+		w := sourceWindowInfo{className: tc.class, processID: 12, currentProcessID: 14, visible: true, title: "Game"}
+		if got := w.automatic(15, tc.image); got != tc.allowed || w.automatic(12, tc.image) {
+			t.Errorf("%s %s allowed=%t want=%t", tc.class, tc.image, got, tc.allowed)
+		}
+		w.title = "  "
+		if w.listed() || w.automatic(15, tc.image) != tc.allowed {
+			t.Errorf("untitled foreground %s must keep its process checks without entering the general list", tc.class)
+		}
+		for flags := 1; flags < 16; flags++ {
+			hidden := w
+			hidden.visible, hidden.owned, hidden.cloaked = flags&1 == 0, flags&2 != 0, flags&4 != 0
+			if flags&8 != 0 {
+				hidden.style |= 0x20000000
+			}
+			if hidden.automatic(15, tc.image) {
+				t.Fatalf("accepted ineligible %s flags=%05b", tc.image, flags)
+			}
+		}
+	}
+}

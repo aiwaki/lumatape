@@ -1,4 +1,5 @@
 #include "capture.h"
+#include "capture_lifecycle.h"
 
 #include <array>
 #include <cstddef>
@@ -19,6 +20,24 @@ static_assert(offsetof(VhsCaptureTelemetryV1, incoming_age_100ns) == 40);
 static_assert(offsetof(VhsCaptureTelemetryV1, acquire_call_100ns) == 112);
 static_assert(offsetof(VhsCaptureTelemetryV1, source_idle_100ns) == 128);
 
+static_assert([] {
+    lumatape::CaptureLifecycle state;
+    using Call = lumatape::CaptureLifecycle::Call;
+    {
+        Call acquire(state);
+        if (state.accepts() || state.accepts(true)) return false;
+    }
+    if (!state.accepts()) return false;
+    {
+        Call close(state, true);
+        if (state.accepts() || state.accepts(true)) return false;
+    }
+    // Close returned after a timeout with its worker still running.
+    if (state.accepts() || !state.accepts(true)) return false;
+    Call retry(state, true);
+    return !state.accepts() && !state.accepts(true);
+}());
+
 int main() {
     auto check = [](bool condition, const char* description) {
         if (!condition) std::fprintf(stderr, "ABI smoke failed: %s\n", description);
@@ -28,6 +47,11 @@ int main() {
     VhsCapture* capture = nullptr;
     if (!check(vhs_capture_interval_us(nullptr) == -1, "null handle has no WGC interval")) return 1;
     std::array<char, 256> error{};
+    uint32_t white = 42;
+    if (!check(vhs_capture_open_color(0, 0, &white, &capture, nullptr, 0) == -1 &&
+        !capture && white == 42, "failed color-aware open leaves outputs untouched") ||
+        !check(vhs_capture_begin_hdr(nullptr, 0, 1, 1, nullptr, 0) == -1, "HDR needs a live acquisition") ||
+        !check(vhs_capture_present_hdr(nullptr, 0, nullptr, 0) == -1, "HDR needs a completed render")) return 1;
     if (!check(vhs_capture_close(&capture, error.data(), static_cast<uint32_t>(error.size())) == 1,
         "close a null handle") || !check(capture == nullptr, "close preserves null")) return 1;
     if (!check(vhs_capture_close(&capture, nullptr, 0) == 1, "repeated close without error buffer")) return 1;

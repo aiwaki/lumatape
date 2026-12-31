@@ -1,5 +1,14 @@
-param([string]$Version='0.3.6',[string]$Commit='working-tree',[string]$BuildTime='unknown',[string]$NativeFrom='',[string]$LicenseFrom='',[string]$WindowsSdkVersion='')
+param([string]$Version='0.3.7',[string]$Commit='working-tree',[string]$BuildTime='unknown',[string]$NativeFrom='',[string]$LicenseFrom='',[string]$WindowsSdkVersion='',[string]$Addon='',[string]$VulkanLayer='')
 $ErrorActionPreference='Stop'
+$packageOptions=@()
+if($Addon){
+  if(!(Test-Path -LiteralPath $Addon -PathType Leaf)){throw 'Missing LumaTape add-on'}
+  $packageOptions=@('--addon',(Resolve-Path -LiteralPath $Addon).ProviderPath)
+}
+if($VulkanLayer){
+  if(!(Test-Path -LiteralPath $VulkanLayer -PathType Leaf)){throw 'Missing LumaTape Vulkan layer'}
+  $packageOptions+=@('--vulkan-layer',(Resolve-Path -LiteralPath $VulkanLayer).ProviderPath)
+}
 $updateChannel='unconfigured'
 $hasUpdateEndpoint=-not [string]::IsNullOrEmpty($env:LUMATAPE_UPDATE_ENDPOINT)
 $hasUpdateKey=-not [string]::IsNullOrEmpty($env:LUMATAPE_UPDATE_PUBLIC_KEY)
@@ -35,13 +44,13 @@ try {
   if($LASTEXITCODE -ne 0){throw 'Locked Rust dependency download failed'}
   python desktop/scripts/licenses.py --output "$licenses/rust"
   if($LASTEXITCODE -ne 0){throw 'License collection failed'}
-  python scripts/stage-installer.py --licenses $licenses
+  python scripts/stage-installer.py --licenses $licenses @packageOptions
   if($LASTEXITCODE -ne 0){throw 'Installer notice staging failed'}
   Push-Location desktop
   try {
     npm run tauri -- build --target x86_64-pc-windows-msvc --no-bundle -- --locked
     if($LASTEXITCODE -ne 0){throw 'Tauri build failed'}
   } finally {Pop-Location}
-  python scripts/package-desktop.py --shell desktop/src-tauri/target/x86_64-pc-windows-msvc/release/lumatape.exe --engine $engine --licenses $licenses --version $Version --revision $Commit --build-time $BuildTime --update-channel $updateChannel
+  python scripts/package-desktop.py --shell desktop/src-tauri/target/x86_64-pc-windows-msvc/release/lumatape.exe --engine $engine --licenses $licenses --version $Version --revision $Commit --build-time $BuildTime --update-channel $updateChannel @packageOptions
   if($LASTEXITCODE -ne 0){throw 'Packaging failed'}
 } finally {Pop-Location}

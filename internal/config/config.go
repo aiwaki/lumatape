@@ -21,30 +21,33 @@ const Version = 1
 const MaxFileSize = 64 << 10
 
 type Config struct {
-	Version   int             `json:"version"`
-	Mode      string          `json:"mode"`
-	Enabled   bool            `json:"enabled"`
-	Target    Target          `json:"target"`
-	Capture   CaptureSettings `json:"capture"`
-	Preset    string          `json:"preset"`
-	Shader    ShaderConfig    `json:"shader"`
-	Effects   Effects         `json:"effects"`
-	Screen    Screen          `json:"screen"`
-	Aspect    Aspect          `json:"aspect"`
-	InputMode string          `json:"input_mode"`
-	Hotkeys   Hotkeys         `json:"hotkeys"`
+	Version    int             `json:"version"`
+	Mode       string          `json:"mode"`
+	Enabled    bool            `json:"enabled"`
+	AutoWindow bool            `json:"auto_window"`
+	Target     Target          `json:"target"`
+	Capture    CaptureSettings `json:"capture"`
+	Preset     string          `json:"preset"`
+	Shader     ShaderConfig    `json:"shader"`
+	Effects    Effects         `json:"effects"`
+	Screen     Screen          `json:"screen"`
+	Aspect     Aspect          `json:"aspect"`
+	InputMode  string          `json:"input_mode"`
+	Hotkeys    Hotkeys         `json:"hotkeys"`
 }
 
 const (
+	TransferDirect        = "direct"
 	TransferAuto          = "auto"
 	TransferGPU           = "gpu"
 	TransferCompatibility = "compatibility"
 )
 
-// CaptureSettings preserves the user preference. Auto may resolve to CPU only
-// after a classified GPU interoperability failure; explicit paths stay pinned.
+// The desktop requires explicit consent for Windows capture. The transfer
+// preference alone is not consent: old profiles defaulted to auto or GPU.
 type CaptureSettings struct {
-	Transfer string `json:"transfer"`
+	Transfer           string `json:"transfer"`
+	AllowWindowCapture bool   `json:"allow_window_capture"`
 }
 
 type Target struct {
@@ -88,6 +91,10 @@ const (
 	ShapeFlat    = "flat"
 	ShapeRounded = "rounded"
 	ShapeConvex  = "convex"
+
+	defaultCornerRadius = .04
+	defaultCurvature    = .18
+	defaultGlass        = .15
 )
 
 var ScreenShapes = []string{ShapeFlat, ShapeRounded, ShapeConvex}
@@ -113,7 +120,7 @@ func Default() Config {
 		Target:  Target{Kind: "monitor", Monitor: 0},
 		Capture: CaptureSettings{Transfer: TransferGPU},
 		Preset:  "Subtle CRT", Effects: effects,
-		Screen:    Screen{Shape: ShapeFlat, CornerRadius: .04, Curvature: .18, Glass: .15},
+		Screen:    Screen{Shape: ShapeFlat, CornerRadius: defaultCornerRadius, Curvature: defaultCurvature, Glass: defaultGlass},
 		Aspect:    Aspect{Method: "mask", Scale: geometry.Fit},
 		InputMode: "mouse-exact",
 		Hotkeys:   Hotkeys{Toggle: "Ctrl+Alt+F9", Emergency: "Ctrl+Alt+F10"},
@@ -179,8 +186,8 @@ func (c Config) Effective() Effects {
 
 // EffectiveScreen is shader-ready and leaves saved settings intact. The
 // renderer never derives deformation from the legacy CRT.Curvature control;
-// an explicitly selected convex Full screen moves pixels and projects the system
-// cursor through the same geometry without altering input.
+// the convex shape moves pixels. Only a captured window can project the
+// system cursor. Direct processing affects only the game's own image.
 func (c Config) EffectiveScreen() Screen {
 	s := c.Screen
 	i := c.Effects.Intensity
@@ -205,8 +212,8 @@ func (c Config) Validate() error {
 	if c.Mode != "overlay" && c.Mode != "full" {
 		return fmt.Errorf(locale.Text("неизвестный режим %q", "unknown mode %q"), c.Mode)
 	}
-	if c.Capture.Transfer != TransferAuto && c.Capture.Transfer != TransferGPU && c.Capture.Transfer != TransferCompatibility {
-		return errors.New(locale.Text("capture.transfer должен быть auto, gpu или compatibility", "capture transfer must be auto, gpu or compatibility"))
+	if c.Capture.Transfer != TransferDirect && c.Capture.Transfer != TransferAuto && c.Capture.Transfer != TransferGPU && c.Capture.Transfer != TransferCompatibility {
+		return errors.New(locale.Text("capture.transfer должен быть direct, auto, gpu или compatibility", "capture transfer must be direct, auto, gpu or compatibility"))
 	}
 	if err := c.Shader.Validate(); err != nil {
 		return err
@@ -220,7 +227,9 @@ func (c Config) Validate() error {
 	if len(c.Target.WindowTitle) > 4096 || strings.ContainsRune(c.Target.WindowTitle, 0) {
 		return errors.New(locale.Text("заголовок окна слишком длинный или содержит NUL", "window title is too long or contains NUL"))
 	}
-	if c.Target.Kind == "window" && strings.TrimSpace(c.Target.WindowTitle) == "" {
+	// A stopped desktop profile can keep its Full preferences with no source.
+	// Never use a made-up title to stand for a missing window.
+	if c.Target.Kind == "window" && strings.TrimSpace(c.Target.WindowTitle) == "" && (c.Enabled || c.Aspect.Enabled || c.Target.WindowTitle != "") {
 		return errors.New(locale.Text("для источника-окна нужен заголовок", "window target requires a title selector"))
 	}
 	if c.Preset != "Custom" {
@@ -281,6 +290,10 @@ func (c Config) Validate() error {
 // duplicate keys, malformed JSON and trailing documents. This prevents a typo
 // from silently weakening an emergency control or loading only half a config.
 func Decode(data []byte) (Config, error) {
+	return decode(data, false)
+}
+
+func decode(data []byte, desktopProfile bool) (Config, error) {
 	if len(data) > MaxFileSize {
 		return Config{}, errors.New(locale.Text("размер настроек превышает 64 KiB", "config exceeds 64 KiB"))
 	}
@@ -294,7 +307,11 @@ func Decode(data []byte) (Config, error) {
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return Config{}, err
 	}
+	hasAutoWindow := false
 	for key, value := range fields {
+		if strings.EqualFold(key, "auto_window") {
+			hasAutoWindow = true
+		}
 		if strings.EqualFold(key, "preset") {
 			var name string
 			if err := json.Unmarshal(value, &name); err != nil {
@@ -317,6 +334,29 @@ func Decode(data []byte) (Config, error) {
 	if err := c.Validate(); err != nil {
 		return Config{}, err
 	}
+	// Only the desktop host migrates missing fields. CLI, IPC drafts, and
+	// explicitly enabled whole-monitor overlays retain their old semantics.
+	if desktopProfile && !hasAutoWindow && !(c.Enabled && c.Target.Kind == "monitor") {
+		c.AutoWindow = true
+	}
+	// Older desktop profiles used overlay+auto to stage Full before the
+	// first window. Explicit Lightweight used overlay+gpu and stays intact.
+	stagedFull := c.Mode == "overlay" && c.Capture.Transfer == TransferAuto && (c.AutoWindow || c.Target.Kind == "window" || !c.Enabled)
+	if desktopProfile && !c.Capture.AllowWindowCapture && c.Capture.Transfer != TransferDirect && (c.Mode == "full" || stagedFull) {
+		c.Mode, c.Capture.Transfer = "full", TransferDirect
+		if c.Target.Kind == "monitor" {
+			c.Enabled = false
+		}
+		c.Target.Kind = "window"
+		c.Aspect.Enabled = false
+		if c.DirectRestriction() != "" {
+			// Keep custom settings available for an explicit capture choice.
+			c.Enabled = false
+		}
+		if err := c.Validate(); err != nil {
+			return Config{}, err
+		}
+	}
 	return c, nil
 }
 
@@ -332,6 +372,15 @@ func Load(path string) (Config, error) {
 // first launch from an existing profile that intentionally uses default fields.
 // Load retains its historical missing-file defaults for CLI/reload callers.
 func LoadExisting(path string) (Config, error) {
+	return loadExisting(path, false)
+}
+
+// LoadDesktop applies the desktop migration only to files on disk.
+func LoadDesktop(path string) (Config, error) {
+	return loadExisting(path, true)
+}
+
+func loadExisting(path string, desktopProfile bool) (Config, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return Config{}, err
@@ -341,7 +390,7 @@ func LoadExisting(path string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	c, err := Decode(data)
+	c, err := decode(data, desktopProfile)
 	if err != nil {
 		return Config{}, fmt.Errorf("%s: %w", path, err)
 	}

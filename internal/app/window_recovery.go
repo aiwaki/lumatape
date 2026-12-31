@@ -11,6 +11,7 @@ import (
 
 	"github.com/aiwaki/lumatape/internal/geometry"
 	"github.com/aiwaki/lumatape/internal/locale"
+	"github.com/aiwaki/lumatape/internal/platform/win32"
 )
 
 type recoveryProcess struct {
@@ -22,6 +23,13 @@ type recoveryPlacement struct {
 	Minimum, Maximum   [2]int32
 	Normal             [4]int32
 }
+
+const (
+	legacyWindow43   = 1
+	fullscreenRecord = 2
+	window43Record   = 3
+)
+
 type windowRecoveryToken struct {
 	Version          int
 	Owner, Target    recoveryProcess
@@ -29,10 +37,17 @@ type windowRecoveryToken struct {
 	Original, Client geometry.Rect
 	Placement        recoveryPlacement
 	Applied          bool
+	FrameStyle       uint32    `json:",omitempty"`
+	FrameExtended    uint32    `json:",omitempty"`
+	AppliedNormal    *[4]int32 `json:",omitempty"`
+}
+
+func (t windowRecoveryToken) originalFrame() win32.WindowFrame {
+	return win32.WindowFrame{Style: t.FrameStyle, Extended: t.FrameExtended}
 }
 
 func (t windowRecoveryToken) validate() error {
-	if t.Version != 1 || t.Owner.PID == 0 || t.Target.PID == 0 || t.Owner.Created == 0 || t.Target.Created == 0 || t.Window == 0 || t.Nonce == 0 {
+	if (t.Version != legacyWindow43 && t.Version != fullscreenRecord && t.Version != window43Record) || t.Owner.PID == 0 || t.Target.PID == 0 || t.Owner.Created == 0 || t.Target.Created == 0 || t.Window == 0 || t.Nonce == 0 {
 		return errors.New(locale.Text("неверная идентичность восстановления окна", "invalid window recovery identity"))
 	}
 	if err := t.Original.Validate(); err != nil {
@@ -41,7 +56,14 @@ func (t windowRecoveryToken) validate() error {
 	if err := t.Client.Validate(); err != nil {
 		return err
 	}
-	if t.Client.W*3 != t.Client.H*4 {
+	if t.Version != legacyWindow43 && (t.Placement.ShowCommand == 2 || t.Applied != (t.AppliedNormal != nil) || !validNormal(t.Placement.Normal) || (t.Applied && !validNormal(*t.AppliedNormal))) {
+		return errors.New(locale.Text("Повреждена запись о положении окна.", "Invalid window placement record."))
+	}
+	if t.Version == fullscreenRecord {
+		if !t.originalFrame().Valid() {
+			return errors.New(locale.Text("Повреждена запись о рамке окна.", "Invalid window frame record."))
+		}
+	} else if t.Client.W*3 != t.Client.H*4 || (t.Version == legacyWindow43 && t.AppliedNormal != nil) || t.FrameStyle != 0 || t.FrameExtended != 0 {
 		return errors.New(locale.Text("неверные пропорции клиента в записи восстановления", "invalid recovery client aspect"))
 	}
 	if t.Placement.ShowCommand != 1 && t.Placement.ShowCommand != 2 && t.Placement.ShowCommand != 3 {
@@ -49,6 +71,29 @@ func (t windowRecoveryToken) validate() error {
 	}
 	return nil
 }
+
+// rcNormalPosition is in workspace coordinates. Do not compare it to desktop
+// pixel coordinates from GetWindowRect, especially while Windows substitutes
+// an iconic rectangle for a minimized window.
+func (t windowRecoveryToken) ownsWindow43(now recoveryPlacement, client geometry.Rect) bool {
+	if t.Version != window43Record || !t.Applied || t.AppliedNormal == nil || now.Normal != *t.AppliedNormal {
+		return false
+	}
+	return now.ShowCommand == 2 || (now.ShowCommand == 1 && client == t.Client)
+}
+
+func (t windowRecoveryToken) restorePlacement43(minimized bool) recoveryPlacement {
+	p := t.Placement
+	if minimized {
+		if p.ShowCommand == 3 {
+			p.Flags |= 2 // WPF_RESTORETOMAXIMIZED
+		}
+		p.ShowCommand = 2 // SW_SHOWMINIMIZED
+	}
+	return p
+}
+
+func validNormal(rect [4]int32) bool { return rect[0] < rect[2] && rect[1] < rect[3] }
 
 func readWindowRecovery(path string) (windowRecoveryToken, error) {
 	var t windowRecoveryToken
@@ -132,4 +177,22 @@ func decideWindowRecovery(t windowRecoveryToken, ownerAlive, targetSame, markerS
 		return recoveryForget, nil
 	} // an independent move/resize wins
 	return recoveryKeep, fmt.Errorf(locale.Text("после прерванного изменения геометрия окна не определена; восстановите источник вручную (исходные границы %+v)", "an interrupted window change has uncertain geometry; restore the source manually (original bounds %+v)"), t.Original)
+}
+
+// A maximized window has a separate normal rectangle. During an interrupted
+// entry it may have been unmaximized but not yet moved to the monitor.
+func (t windowRecoveryToken) restoreFullscreenPlacement(outer geometry.Rect, now recoveryPlacement, frame win32.WindowFrame, rollback bool) bool {
+	if rollback {
+		return true
+	}
+	if !frame.Applied() && frame != t.originalFrame() {
+		return false
+	}
+	if now.ShowCommand == 2 {
+		return t.Applied && now.Normal == *t.AppliedNormal
+	}
+	if outer == t.Client {
+		return !t.Applied || now.Normal == *t.AppliedNormal
+	}
+	return !t.Applied && t.Placement.ShowCommand == 3 && now.ShowCommand == 1 && t.Placement.Normal == now.Normal
 }

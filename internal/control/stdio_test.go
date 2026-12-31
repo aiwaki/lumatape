@@ -272,3 +272,28 @@ func TestShortOutputCannotClaimDeliveredResponse(t *testing.T) {
 	_ = w.Close()
 	_ = s.Close()
 }
+
+func TestPendingStopDoesNotConsumePriorityOrConfuseStatusPolls(t *testing.T) {
+	s, w, _ := pipeServer(t)
+	for _, kind := range []string{"snapshot", "emergency", "quit"} {
+		wake := make(chan struct{}, 1)
+		s.SetWake(func() { wake <- struct{}{} })
+		sendRequest(t, w, kind, kind)
+		select {
+		case <-wake:
+		case <-time.After(time.Second):
+			t.Fatal("no wake")
+		}
+		if got := s.PendingStop(); got != (kind != "snapshot") {
+			t.Fatalf("%s pending stop=%t", kind, got)
+		}
+		if r, ok := s.Next(); !ok || r.Type != kind || s.PendingStop() {
+			t.Fatalf("pending check consumed or latched %s", kind)
+		}
+	}
+	_ = w.Close()
+	<-s.Done()
+	if !s.PendingStop() {
+		t.Fatal("EOF must cancel automatic binding")
+	}
+}

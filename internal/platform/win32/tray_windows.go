@@ -8,17 +8,11 @@ import (
 	"unsafe"
 )
 
-const (
-	EventMenu      = 1
-	EventToggle    = 2
-	EventEmergency = 3
-	EventQuit      = 4
-	EventSettings  = 5
-)
-
 type Tray struct {
 	HWND                      uintptr
 	events                    []int
+	toggleOrigin              Window
+	pendingToggle             bool
 	icon                      notifyIcon
 	callback                  uintptr
 	taskbarMessage            uintptr
@@ -77,6 +71,16 @@ func NewTray(visibleIcon bool) (*Tray, error) {
 			if event := t.keys.event(int(w)); event != 0 {
 				t.events = append(t.events, event)
 				if event == EventToggle {
+					// Pin the foreground at WM_HOTKEY. No enumeration here.
+					h := Foreground()
+					origin := Window{Handle: h}
+					if h != 0 {
+						call("GetWindowThreadProcessId", h, uintptr(unsafe.Pointer(&origin.PID)))
+					}
+					if t.pendingToggle && t.toggleOrigin != origin {
+						origin = Window{}
+					}
+					t.toggleOrigin, t.pendingToggle = origin, true
 					t.LastToggle++
 				} else {
 					t.LastEmergency++
@@ -87,7 +91,9 @@ func NewTray(visibleIcon bool) (*Tray, error) {
 			t.events = append(t.events, EventQuit)
 			return 0
 		case 0x11:
-			t.events = append(t.events, EventEmergency)
+			// A normal Windows logout must not permanently disable automatic
+			// capture. It still needs the same priority and ownership cleanup.
+			t.events = append(t.events, EventSessionEnd)
 			return 1
 		case 0x16:
 			if w != 0 {
@@ -155,7 +161,20 @@ func (t *Tray) Tooltip(value string) {
 	shell32.NewProc("Shell_NotifyIconW").Call(1, uintptr(unsafe.Pointer(&t.icon)))
 	t.icon.Flags = 1 | 2 | 4
 }
-func (t *Tray) Events() []int { e := t.events; t.events = nil; return e }
+func (t *Tray) Events() ([]int, Window) {
+	events, origin := t.events, t.toggleOrigin
+	t.events, t.toggleOrigin, t.pendingToggle = nil, Window{}, false
+	return events, origin
+}
+
+// PendingAction is used on the owner thread after a slow capture preflight.
+// It must not consume any messages that the next normal pump will dispatch.
+func (t *Tray) PendingAction() bool {
+	var msg [8]uintptr // room for MSG on Windows x64
+	const wmHotkey = 0x0312
+	return call("PeekMessageW", uintptr(unsafe.Pointer(&msg[0])), t.HWND, wmHotkey, wmHotkey, 0) != 0 || len(t.events) != 0
+}
+
 func (t *Tray) Notify(title, body string) {
 	if !t.visibleIcon {
 		return

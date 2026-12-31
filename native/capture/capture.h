@@ -48,7 +48,7 @@ typedef struct VhsCaptureStats {
     int64_t readback_wait_100ns; // Copy submission -> Map ready; includes polling.
     int64_t upload_call_100ns;   // Wall duration of glTexSubImage2D, not GPU time.
     int64_t cpu_transfer_100ns;  // Successful Map -> upload -> Unmap wall duration.
-    uint64_t bytes_per_frame;   // Client width * height * 4, excludes row padding.
+    uint64_t bytes_per_frame;   // Input pixels * 4 (SDR) or 8 (HDR), excludes padding.
 } VhsCaptureStats;
 
 // Optional, versioned diagnostic extension. Existing frame/stats ABI is unchanged.
@@ -86,8 +86,8 @@ VHS_API uint32_t VHS_CALL vhs_capture_abi_version(void);
 // in whole microseconds (including 0), -1 unavailable, -2 setter failed.
 // This does not measure source or presentation cadence.
 VHS_API int32_t VHS_CALL vhs_capture_interval_us(VhsCapture* capture);
-// Window-only WGC. Rejects current-process windows, child windows, HDR/Advanced
-// Color, missing cursor-disable API, and drivers without a working GPU interop.
+// Window-only WGC. Legacy callers only receive SDR. Rejects current-process
+// windows, child windows, missing cursor-disable API and missing GPU interop.
 // On failure normally *out_capture remains NULL. If partial initialization
 // cleanup also fails, it retains a non-NULL handle: Close it and treat a failed
 // Close as fatal instead of unloading the DLL or destroying its GL context.
@@ -95,9 +95,21 @@ VHS_API int32_t VHS_CALL vhs_capture_open(uintptr_t hwnd, VhsCapture** out_captu
     char* error, uint32_t error_capacity);
 // Explicit opt-in only. GPU=0 is identical to open. Compatibility=1 uses one
 // D3D11 staging readback and a CPU->GL upload; slower, never an automatic fallback.
-// The same SDR/window/cursor/context and cleanup requirements apply to both.
+// The same window/cursor/context and cleanup requirements apply to both.
 VHS_API int32_t VHS_CALL vhs_capture_open_ex(uintptr_t hwnd, uint32_t transfer,
     VhsCapture** out_capture, char* error, uint32_t error_capacity);
+// Opt in to scRGB. Zero means SDR (BGRA8), positive means linear RGBA16F
+// with SDR reference white in thousandths of 80 nits. Only this entry point
+// may return 2 from acquire: hide, close and reopen after a color-mode change.
+VHS_API int32_t VHS_CALL vhs_capture_open_color(uintptr_t hwnd, uint32_t transfer,
+    uint32_t* white_milli, VhsCapture** out_capture, char* error, uint32_t error_capacity);
+// Between acquire and release, bind the HDR draw target on the current GL
+// context. Render with the top row at y=0. Release restores GL and transfers
+// ownership to D3D. Present only after release and final freshness checks.
+VHS_API int32_t VHS_CALL vhs_capture_begin_hdr(VhsCapture* capture, uintptr_t overlay,
+    uint32_t width, uint32_t height, char* error, uint32_t error_capacity);
+VHS_API int32_t VHS_CALL vhs_capture_present_hdr(VhsCapture* capture, uint32_t vsync,
+    char* error, uint32_t error_capacity);
 VHS_API int32_t VHS_CALL vhs_capture_get_stats(VhsCapture* capture,
     VhsCaptureStats* stats, char* error, uint32_t error_capacity);
 VHS_API int32_t VHS_CALL vhs_capture_get_telemetry_v1(VhsCapture* capture,
@@ -111,7 +123,7 @@ VHS_API int32_t VHS_CALL vhs_capture_can_reuse_idle(VhsCapture* capture,
     char* error, uint32_t error_capacity);
 // 1: GL owns the texture, release REQUIRED after drawing; 0: nothing suitable
 // yet (startup/resize/minimized); -1: stop presenting and report error.
-// The cropped texture's top row is v=0 (D3D convention). It is BGRA UNORM SDR,
+// The cropped texture's top row is v=0 (D3D convention). SDR is BGRA UNORM
 // sampled as normal RGBA by GL, containing sRGB-encoded values, NOT GL_SRGB8.
 // Frame retrieval/Map probe do not wait; GPU ownership transfer or CPU upload
 // may synchronize the driver. Compatibility is intentionally a slower path.
@@ -121,7 +133,9 @@ VHS_API int32_t VHS_CALL vhs_capture_release(VhsCapture* capture,
     char* error, uint32_t error_capacity);
 // Idempotent for *capture == NULL. On successful close, writes NULL. Close
 // before destroying the host GL context. Returns -1 on wrong thread/context.
-// A failed close retains the handle; do not unload this DLL or destroy its GL
+// A failed close retains the handle for a close retry only. Calls on this
+// handle cannot be nested, even from a synchronous window message dispatched
+// by close. Do not unload this DLL or destroy its GL
 // context while resources remain owned. Report the error and terminate safely.
 VHS_API int32_t VHS_CALL vhs_capture_close(VhsCapture** capture,
     char* error, uint32_t error_capacity);

@@ -24,6 +24,7 @@ func TestDesktopToggleLikePower(t *testing.T) {
 	}
 	for _, pair := range [][2]string{{config.TransferAuto, "full"}, {config.TransferGPU, "overlay"}} {
 		c.Capture.Transfer = pair[0]
+		c.Capture.AllowWindowCapture = pair[0] == config.TransferAuto
 		on, err := toggleDraft(c, false, true, true)
 		want := c
 		want.Mode, want.Enabled, want.Effects.Intensity = pair[1], true, 1
@@ -64,6 +65,23 @@ func TestDeferMissingCaptureOnlyForIdlePreferences(t *testing.T) {
 		p.Source = mask&16 != 0
 		if deferMissingCapture(p, old, draft, mask&32 == 0, mask&64 != 0, mask&128 != 0) {
 			t.Fatalf("bypassed preflight for mask %d", mask)
+		}
+	}
+}
+
+func TestShortcutPicksOnlyUnboundDesktopSource(t *testing.T) {
+	for bits := 0; bits < 64; bits++ {
+		c := config.Default()
+		c.Enabled = bits&1 != 0
+		if bits&2 != 0 {
+			c.Target.Kind = "window"
+			c.Target.WindowTitle = "closed game"
+		}
+		c.Aspect.Enabled = bits&4 != 0
+		live, recovery, standalone := bits&8 != 0, bits&16 != 0, bits&32 != 0
+		want := bits == 0 || bits == 2 || bits == 3
+		if canPickForeground(c, !standalone, live, recovery) != want {
+			t.Fatalf("unexpected shortcut policy for flags %06b", bits)
 		}
 	}
 }

@@ -2,10 +2,14 @@
 
 package app
 
-import "github.com/aiwaki/lumatape/internal/platform/win32"
+import (
+	"errors"
 
-// Observe only foreground transitions. Never retarget capture, enable an effect
-// or take focus; this is a suggestion for the next explicit UI selection.
+	"github.com/aiwaki/lumatape/internal/locale"
+	"github.com/aiwaki/lumatape/internal/platform/win32"
+)
+
+// Suggestions are separate from automatic selection and never take focus.
 func (a *application) observeForegroundSource() {
 	hwnd := win32.Foreground()
 	if hwnd == a.lastForeground {
@@ -22,4 +26,21 @@ func (a *application) observeForegroundSource() {
 			return
 		}
 	}
+}
+
+// Manual shortcuts retain their old one-shot selection rule even when the
+// automatic follower is disabled.
+func (a *application) mayPickForeground() bool {
+	return canPickForeground(a.cfg, a.controllerPID != 0, win32.SameProcess(a.target.Handle, a.target.PID), a.geometryPending())
+}
+
+func (a *application) hotkeyWindow(origin win32.Window) (win32.Window, error) {
+	if origin.Handle == win32.Foreground() && origin.PID != 0 && origin.PID != a.controllerPID {
+		for _, w := range a.availableWindows() {
+			if w.Handle == origin.Handle && w.PID == origin.PID && win32.Visible(w.Handle) && win32.SameProcess(w.Handle, w.PID) && w.Handle == win32.Foreground() {
+				return w, nil
+			}
+		}
+	}
+	return win32.Window{}, errors.New(locale.Text("Перейдите в окно игры и снова нажмите сочетание.", "Switch to the game and press the shortcut again."))
 }

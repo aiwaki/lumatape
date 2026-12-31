@@ -14,6 +14,7 @@ func (a *application) resetFrameMetrics() {
 	a.metricSummary = a.metrics.Snapshot()
 	a.metricSummaryAt, a.lastPresented, a.lastFrameAt, a.gpuObservedAt = time.Time{}, time.Time{}, time.Time{}, time.Time{}
 	a.metricSize = geometry.Size{}
+	a.renderer.ResetTiming()
 	a.lastGPUSequence = a.renderer.GPUTimeSequence
 }
 
@@ -32,6 +33,7 @@ func (a *application) observeFrameMetrics(now time.Time, frame capture.Frame, fu
 		TransferMS: -1, FrameAgeMS: -1, PresentIntervalMS: -1, CaptureAvailable: full,
 	}
 	if full && a.capture != nil {
+		sample.HDRWhite = a.capture.HDRWhite()
 		sample.WGCIntervalUS = a.capture.CaptureIntervalUS()
 		sample.WGCSystemDefault = a.wgcSystemDefault
 		sample.DrainDrops = frame.Dropped

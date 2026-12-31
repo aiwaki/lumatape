@@ -7,6 +7,24 @@ import (
 	"github.com/aiwaki/lumatape/internal/geometry"
 )
 
+func TestFullMinimizedSelection(t *testing.T) {
+	for _, live := range []bool{false, true} {
+		for _, visible := range []bool{false, true} {
+			for _, empty := range []bool{false, true} {
+				p := transitionPlan{Source: true, Capture: true, RestoreFormat: true}
+				if got := waitForRestoredSource(p, live, visible, empty); got != (live && (!visible || empty)) {
+					t.Fatalf("live %t visible %t empty %t: deferred %t", live, visible, empty, got)
+				}
+				for _, osChange := range []transitionPlan{{ApplySystem: true}, {ApplyWindow: true}} {
+					if waitForRestoredSource(osChange, live, visible, empty) {
+						t.Fatal("skipped preflight before OS mutation")
+					}
+				}
+			}
+		}
+	}
+}
+
 func validFullConfig() config.Config {
 	c := config.Default()
 	c.Mode = "full"

@@ -38,10 +38,12 @@ type application struct {
 	capture                             *capture.Capture
 	captureError                        error
 	monitors                            []win32.Monitor
+	topologyPaused                      bool
 	monitorDevice                       string
 	target                              win32.Window
 	bounds                              geometry.Rect
 	visible, suspended, quit            bool
+	order                               overlayOrder
 	terminalError                       error
 	abandonGPU                          bool
 	captureRecovery                     captureRecoveryGate
@@ -53,6 +55,8 @@ type application struct {
 	cpuMS, ageMS                        float64
 	frameCount, maxFrames               int
 	pacer                               *pacing.Pacer
+	pacingTrial                         pacingTrial
+	disablePacingTrial                  bool
 	pacingInterval                      time.Duration
 	refreshHz                           uint32
 	pacingDevice                        string
@@ -68,6 +72,8 @@ type application struct {
 	captureAcquireMS                    float64
 	captureReleaseMS, swapMS            float64
 	captureSlowLogs, captureWaitingLogs captureEventGate
+	direct                              directSession
+	noFrameSince                        time.Time
 	snapshotPath                        string
 	snapshotAfter                       int
 	snapshotDone                        bool
@@ -105,6 +111,7 @@ type application struct {
 	shaderProgram, previewShader        *render.ShaderProgram
 	resolvedTransfer                    string
 	lastForeground                      uintptr
+	automatic                           automaticWindow
 	suggestedSource                     *controlSource
 	pointerSession                      *pointer.Session
 	pointerEngaged                      bool
@@ -256,11 +263,14 @@ func Run(args []string) (err error) {
 	if e != nil {
 		return e
 	}
+	c = desktopStartup(c, *controlStdio)
 	if *windowTitle != "" {
 		c.Target.Kind = "window"
 		c.Target.WindowTitle = *windowTitle
+		c.AutoWindow = false
 	}
 	if *monitor >= 0 {
+		c.AutoWindow = false
 		c.Target.Kind = "monitor"
 		c.Target.Monitor = *monitor
 	}
@@ -269,9 +279,16 @@ func Run(args []string) (err error) {
 	}
 	if *transfer != "" {
 		c.Capture.Transfer = *transfer
+		c.Capture.AllowWindowCapture = *transfer != config.TransferDirect
 	}
 	if e = c.Validate(); e != nil {
 		return e
+	}
+	if c.Mode == "full" && c.Capture.Transfer != config.TransferDirect && !windowCaptureAllowed(c, *controlStdio) {
+		return captureConsentError()
+	}
+	if c.Capture.Transfer == config.TransferDirect && !*controlStdio {
+		return errors.New(locale.Text("Для прямого режима запустите LumaTape. Для захвата окна в CLI укажите --capture-transfer auto, gpu или compatibility.", "Launch LumaTape for direct mode. For CLI window capture specify --capture-transfer auto, gpu or compatibility."))
 	}
 	if e = validateSnapshotRequest(c, *snapshot, *snapshotAfter, *frames); e != nil {
 		return e
@@ -321,6 +338,7 @@ func Run(args []string) (err error) {
 			a.window.Close()
 		}
 	}()
+	a.disablePacingTrial = a.gpuPacing != "auto" || a.wgcSystemDefault || *snapshot != "" || os.Getenv("LUMATAPE_PACING_PROBE") == "off"
 	a.pacingInterval = presentationInterval(0)
 	a.pacingCompatibility = compatibilityCapture(c)
 	a.pacingForcedTimer = forceGPUTimer(a.resolvedConfig(), a.gpuPacing)
@@ -368,10 +386,9 @@ func Run(args []string) (err error) {
 		a.setPhase("error", locale.Text("Горячие клавиши заняты; выберите другие в настройках", "Hotkeys are in use; choose different shortcuts in settings"))
 		a.issue(locale.Text("Горячие клавиши не зарегистрированы", "Hotkeys could not be registered"), e.Error()+locale.Text(" Оверлей останется скрытым до успешной регистрации.", " The overlay will remain hidden until registration succeeds."))
 	}
-	if a.captureError == nil {
-		a.library, a.captureError = capture.Load(a.directory)
+	if controller == nil || windowCaptureAllowed(c, true) {
+		a.loadCaptureBridge()
 	}
-	a.probeGPUCapability()
 	if a.shaderProgram, _, e = a.prepareLiveShader(a.cfg); e != nil {
 		a.suspended = true
 		a.lastError = e.Error()
@@ -393,10 +410,10 @@ func Run(args []string) (err error) {
 		}
 		a.record("shutdown", nil)
 	}()
-	if c.Target.Kind == "window" {
+	if c.Target.Kind == "window" && c.Target.WindowTitle != "" {
 		a.resolveTarget()
 	}
-	if c.Mode == "full" && (c.Target.Kind != "window" || a.library == nil) {
+	if windowCaptureAllowed(c, controller != nil) && (c.Target.Kind != "window" || a.library == nil) {
 		a.suspended = true
 		reason := locale.Text("Для Full выберите окно игры.", "Select a game window for Full.")
 		if a.captureError != nil {
@@ -423,6 +440,9 @@ func Run(args []string) (err error) {
 		a.issue(locale.Text("Диагностика", "Diagnostics"), warning)
 	}
 	if controller != nil {
+		if a.canFollowForeground() && !a.cfg.Enabled {
+			a.waitForActiveWindow()
+		}
 		controller.Emit("ready", a.controlSnapshot())
 	}
 	if *frames == 0 && *snapshot == "" {
@@ -441,8 +461,9 @@ func Run(args []string) (err error) {
 			a.quit = true
 		default:
 		}
-		// One-shot commands run FIFO, once, outside all native event callbacks.
-		for _, event := range a.tray.Events() {
+		// Process stop/quit first, outside all native event callbacks.
+		events, origin := a.tray.Events()
+		for _, event := range win32.ActionBatch(events) {
 			switch event {
 			case win32.EventSettings:
 				a.openSettings()
@@ -450,12 +471,14 @@ func Run(args []string) (err error) {
 				a.hide()
 				a.command(a.tray.Menu(a.menu()))
 			case win32.EventToggle:
-				a.command(cmdToggle)
+				a.commandFrom(cmdToggle, origin)
 				if a.settings != nil {
 					a.settings.Check(uiEnabled, a.cfg.Enabled)
 				}
 			case win32.EventEmergency:
 				a.emergency()
+			case win32.EventSessionEnd:
+				a.stopFilter(true)
 			case win32.EventQuit:
 				a.quit = true
 			}
@@ -468,6 +491,10 @@ func Run(args []string) (err error) {
 		if a.control != nil {
 			a.processControl()
 		}
+		if a.quit {
+			break
+		}
+		a.followForeground(time.Now())
 		if a.quit {
 			break
 		}
@@ -495,6 +522,9 @@ func Run(args []string) (err error) {
 		if time.Since(a.lastTopology) > 500*time.Millisecond {
 			a.refreshMonitors()
 			a.lastTopology = time.Now()
+			if a.quit {
+				break // a failed Close is terminal
+			}
 		}
 		if !a.displayTerminalSeen && !a.confirmationDeadline.IsZero() && time.Now().After(a.confirmationDeadline) {
 			a.hide()
@@ -511,13 +541,24 @@ func Run(args []string) (err error) {
 			}
 		}
 		if e := a.frame(); e != nil {
+			// A capture/device failure must not break every later application.
+			// Only clean teardown without owned geometry permits a new source
+			// or a fresh attempt after a transient capture failure.
+			canSwitch := a.cfg.Enabled && a.cfg.Target.Kind == "window" && a.canFollowForeground()
 			a.hide()
-			a.lastError = e.Error()
-			a.setPhase("error", locale.Text("Рендер остановлен; выбранные настройки сохранены", "Rendering stopped; selected settings are preserved"))
-			a.issue(locale.Text("Рендер остановлен", "Rendering stopped"), e.Error())
-			if cleanup := a.stopAndRestore(); cleanup != nil {
+			var backend *BackendUnavailableError
+			if !errors.As(e, &backend) {
+				e = displayFailure(e)
+				if errors.As(e, &backend) {
+					a.record("capture_color_error", map[string]any{"code": backend.Code, "detail": backend.Cause.Error()})
+				}
+			}
+			cleanup := a.stopAndRestore()
+			if cleanup != nil {
+				canSwitch = false
 				a.lastError = errors.Join(e, cleanup).Error()
 				a.setPhase("recovery-error", locale.Text("Рендер остановлен; восстановление не подтверждено", "Rendering stopped; recovery is unconfirmed"))
+				a.issue(locale.Text("Ошибка восстановления", "Recovery failed"), a.lastError)
 				if a.capture != nil {
 					return errors.Join(e, cleanup)
 				}
@@ -526,6 +567,17 @@ func Run(args []string) (err error) {
 				return e // qualification must not silently succeed with no Full image
 			}
 			a.suspended = true
+			a.automatic.frameFailed(canSwitch && a.pointerFailure == nil, e, a.captureRecovery)
+			if cleanup == nil {
+				if a.automatic.scheduleFrameRetry(time.Now()) {
+					a.record("automatic_stream_retry", map[string]any{"attempt": a.automatic.streamRetries, "reason": e.Error()})
+					a.setPhase("waiting-frame", locale.Text("Игра ещё не передала кадр. Пробуем снова.", "Waiting for the game to present. Retrying capture."))
+				} else {
+					a.lastError = e.Error()
+					a.setPhase("error", locale.Text("Рендер остановлен. Настройки сохранены.", "Rendering stopped. Your settings are preserved."))
+					a.issue(locale.Text("Рендер остановлен", "Rendering stopped"), e.Error())
+				}
+			}
 		}
 		// A hide during frame processing may latch a cursor failure while a WGC
 		// texture is acquired. The frame has now returned ownership, so emergency
@@ -591,8 +643,13 @@ func (a *application) RuntimeStatus() RuntimeStatus {
 		Enabled: a.cfg.Enabled, EffectiveIntensity: a.cfg.Effective().Intensity,
 		GPU: a.gpuCapability, Compatibility: a.cpuCapability, FormatMethod: a.cfg.Aspect.Method,
 		FormatRequested: a.cfg.Aspect.Enabled, RecoveryPending: a.windowRecoveryError != nil || a.displayTerminalSeen || (a.windowRestore != nil && a.windowRestore.transaction.recoveryOnly)}
+	s.FullscreenOwned = a.ownsFullscreen()
 	if a.cfg.Target.Kind == "window" && win32.SameProcess(a.target.Handle, a.target.PID) {
 		if client, err := win32.ClientBounds(a.target.Handle); err == nil && client.W > 0 && client.H > 0 {
+			if monitor, err := a.selectedMonitor(); err == nil && client == monitor.Bounds && win32.Visible(a.target.Handle) {
+				f, err := win32.ReadFrame(a.target.Handle)
+				s.FullscreenActive = err == nil && f.Borderless()
+			}
 			s.SourceClient = &SourceClientBounds{X: client.X, Y: client.Y, Width: client.W, Height: client.H}
 		}
 	}
@@ -636,27 +693,32 @@ func (a *application) RuntimeStatus() RuntimeStatus {
 	if s.Compatibility.State == "" {
 		s.Compatibility.State = "unknown"
 	}
-	if a.library == nil {
-		reason := locale.Text("Capture DLL недоступна", "Capture DLL unavailable")
-		if a.captureError != nil {
-			reason = a.captureError.Error()
-		}
+	if a.library == nil && a.captureError != nil {
+		reason := a.captureError.Error()
 		s.GPU, s.Compatibility = CapabilityStatus{State: "unavailable", Reason: reason, Code: "capture_bridge_unavailable"}, CapabilityStatus{State: "unavailable", Reason: reason, Code: "capture_bridge_unavailable"}
-	} else if !a.library.SupportsCompatibility() {
+	} else if a.library != nil && !a.library.SupportsCompatibility() {
 		s.Compatibility = CapabilityStatus{State: "unavailable", Reason: locale.Text("В этом комплекте недоступен Full CPU. Обновите LumaTape.", "Full CPU is unavailable in this package. Update LumaTape."), Code: "compatibility_bridge_unavailable"}
 	}
 	if a.visible {
 		s.Backend = "lightweight"
 		if a.cfg.Mode == "full" && a.capture != nil {
 			s.Backend = "full-" + transferName(a.capture.Transfer())
+			s.HDRWhite = a.capture.HDRWhite()
 		}
 	}
-	s.observePresentation(a.visible && a.window != nil && win32.Visible(a.window.HWND), a.suspended)
+	if a.direct.ticket != 0 {
+		if state := a.directResult(); directPresented(state) {
+			s.Backend = state
+		}
+		s.observePresentation(s.Backend != "" && s.Phase == "active", a.suspended)
+	} else {
+		s.observePresentation(a.surfaceVisible(), a.suspended)
+	}
 	s.FrameRates = a.metrics.FrameRates(time.Now(), s.SurfaceVisible && !a.suspended)
 	return s
 }
 func (a *application) save() error {
-	if e := config.Save(a.configPath, a.cfg); e != nil {
+	if e := config.Save(a.configPath, a.profileForDisk()); e != nil {
 		a.unsaved = true
 		a.lastError = locale.Text("Настройки не сохранены: ", "Settings not saved: ") + e.Error()
 		a.record("save_error", diagnostics.ErrorData("config_save", e))
@@ -668,6 +730,8 @@ func (a *application) save() error {
 	return nil
 }
 func (a *application) hide() {
+	a.automatic.healthySince = time.Time{}
+	a.stopDirect()
 	if err := a.stopProjectedPointer(); err != nil {
 		a.record("pointer_restore_error", err.Error())
 		// Stop already closes/restores the cursor worker on failure. Do not run
@@ -679,6 +743,7 @@ func (a *application) hide() {
 	if a.visible {
 		a.window.Hide()
 		a.visible = false
+		a.resetPacingTrial()
 		if a.pacer != nil {
 			a.pacer.Reset(time.Now())
 		}
@@ -688,6 +753,7 @@ func (a *application) hide() {
 	}
 }
 func (a *application) closeCapture() error {
+	a.noFrameSince = time.Time{}
 	a.captureRecovery.Suspend()
 	if a.capture == nil {
 		return nil
@@ -729,20 +795,7 @@ func (a *application) resolveTarget() {
 	}
 }
 func (a *application) refreshMonitors() error {
-	m, e := win32.Monitors()
-	if e != nil {
-		a.hide()
-		a.suspended = true
-		a.issue(locale.Text("Мониторы", "Monitors"), e.Error())
-		return e
-	}
-	a.monitors = m
-	if a.pacer != nil {
-		if monitor, e := a.selectedMonitor(); e == nil {
-			a.updatePacing(monitor)
-		}
-	}
-	return nil
+	return a.observeMonitors(win32.Monitors())
 }
 func (a *application) updatePacing(monitor win32.Monitor) {
 	a.refreshHz = 0 // Unknown is distinct from a measured 60 Hz.
@@ -753,6 +806,7 @@ func (a *application) updatePacing(monitor win32.Monitor) {
 	compatibility := compatibilityCapture(a.resolvedConfig())
 	forced := forceGPUTimer(a.resolvedConfig(), a.gpuPacing)
 	if compatibility != a.pacingCompatibility || forced != a.pacingForcedTimer {
+		a.pacingTrial.reset()
 		vsync := false
 		if compatibility || forced {
 			a.api.DisableVSync()
@@ -763,18 +817,40 @@ func (a *application) updatePacing(monitor win32.Monitor) {
 		a.pacingCompatibility, a.pacingForcedTimer = compatibility, forced
 		a.record("pacing", map[string]any{"timer_fallback": a.pacer.UsingTimer(), "cpu_transfer": compatibility, "gpu_timer_override": forced})
 	} else if interval != a.pacingInterval || monitor.Device != a.pacingDevice {
+		a.resetPacingTrial()
 		a.pacer.SetInterval(interval)
 	}
 	a.pacingInterval, a.pacingDevice = interval, monitor.Device
 }
+func (a *application) resetPacingTrial() {
+	if a.pacingTrial.reset() && !a.abandonGPU {
+		a.pacer = pacing.New(a.pacingInterval, a.api.ConfigureVSync())
+	}
+}
+
+func (a *application) checkGPUCadence(now time.Time) {
+	action := a.pacingTrial.observe(now, a.metrics)
+	if action == noChange {
+		return
+	}
+	rates := a.metrics.FrameRates(now, true)
+	event := "pacing_timer_retained"
+	switch action {
+	case testTimer:
+		event = "pacing_timer_trial"
+		a.api.DisableVSync()
+		a.pacer = pacing.New(a.pacingInterval, false)
+		a.pacer.Presented(now)
+	case restoreSync:
+		event = "pacing_vsync_restored"
+		a.pacer = pacing.New(a.pacingInterval, a.api.ConfigureVSync())
+	}
+	a.record(event, map[string]any{"sample": rates, "timer": a.pacer.UsingTimer()})
+}
+
 func (a *application) selectedMonitor() (win32.Monitor, error) {
 	if a.cfg.Target.Kind == "window" && a.target.Handle != 0 {
-		h := win32.MonitorFromWindow(a.target.Handle)
-		for _, m := range a.monitors {
-			if m.Handle == h {
-				return m, nil
-			}
-		}
+		return sourceMonitor(a.monitors, win32.MonitorFromWindow(a.target.Handle))
 	}
 	for _, m := range a.monitors {
 		if m.Device == a.monitorDevice {
@@ -788,12 +864,24 @@ func (a *application) frame() error {
 	if a.projectedPointerFailed() {
 		return nil
 	}
+	// Fullscreen can outlive an inactive filter. Release its journal when
+	// the selected window goes away, including while rendering is idle.
+	if a.ownsFullscreen() && !a.windowRestore.transaction.recoveryOnly && !win32.SameProcess(a.windowRestore.target.Handle, a.windowRestore.target.PID) {
+		if err := a.restoreWindow(); err != nil {
+			return err
+		}
+	}
 	if a.suspended || (!a.cfg.Enabled && !a.cfg.Aspect.Enabled) {
 		a.hide()
-		if !a.cfg.Enabled {
+		if !a.cfg.Enabled && a.canFollowForeground() {
+			a.waitForActiveWindow()
+		} else if !a.cfg.Enabled && (!a.suspended || a.phase == "starting") {
 			a.setPhase("disabled", locale.Text("Эффект выключен", "Effect disabled"))
 		}
 		return a.closeCapture()
+	}
+	if a.topologyPaused {
+		return a.pauseForDisplay()
 	}
 	// A missing source takes precedence over tray focus: there is no game
 	// to return to. Close any stale capture before presenting a pause status.
@@ -809,6 +897,12 @@ func (a *application) frame() error {
 				return e
 			}
 			a.target = win32.Window{}
+			a.direct.rejected = directEndpoint{}
+			if a.canFollowForeground() {
+				a.cfg = withoutAutomaticTarget(a.cfg)
+				a.waitForActiveWindow()
+				return nil
+			}
 			a.setPhase("waiting-source", locale.Text("Источник закрыт; выберите новое окно", "Source closed; select a new window"))
 			a.issue(locale.Text("Источник закрыт", "Source closed"), locale.Text("Выберите новое окно в трее.", "Select a new window in the tray."))
 			return nil
@@ -821,6 +915,25 @@ func (a *application) frame() error {
 		a.hide()
 		a.setPhase("disabled", locale.Text("Эффект выключен", "Effect disabled"))
 		return a.closeCapture()
+	}
+	if a.cfg.Capture.Transfer == config.TransferDirect {
+		if a.controllerPID != 0 && win32.Foreground() == a.target.Handle && win32.Visible(a.target.Handle) {
+			if flags := dxOptions(a.cfg); flags != 0 {
+				if endpoint := directHost(a.target.Handle); a.direct.observe(endpoint) {
+					return a.frameDirect(flags, endpoint)
+				}
+			}
+		}
+		// Loss of focus, a pending registration or a rejected host must
+		// never drop into the overlay/WGC path, even for a single frame.
+		a.hide()
+		a.waitForActiveWindow()
+		return a.closeCapture()
+	}
+	a.stopDirect()
+	if a.cfg.Mode == "full" && !windowCaptureAllowed(a.cfg, a.controllerPID != 0) {
+		a.hide()
+		return errors.Join(captureConsentError(), a.closeCapture())
 	}
 	if a.captureRecovery.Status().State == "blocked" {
 		a.hideForCaptureRecovery()
@@ -838,6 +951,11 @@ func (a *application) frame() error {
 	}
 	m, e := a.selectedMonitor()
 	if e != nil {
+		if a.cfg.Target.Kind == "window" && a.canFollowForeground() {
+			// A mode switch may replace HMONITOR between two observations.
+			// Never guess the old primary while waiting for the new list.
+			return a.pauseForDisplay()
+		}
 		return e
 	}
 	if m.Device != a.pacingDevice || compatibilityCapture(a.resolvedConfig()) != a.pacingCompatibility || forceGPUTimer(a.resolvedConfig(), a.gpuPacing) != a.pacingForcedTimer {
@@ -914,7 +1032,7 @@ func (a *application) frame() error {
 			}
 			a.resolvedTransfer = transferName(a.capture.Transfer())
 			a.updatePacing(m)
-			a.record("capture_opened", map[string]any{"requested_transfer": a.cfg.Capture.Transfer, "transfer": a.resolvedTransfer})
+			a.record("capture_opened", map[string]any{"requested_transfer": a.cfg.Capture.Transfer, "transfer": a.resolvedTransfer, "hdr_scrgb_white": a.capture.HDRWhite()})
 			if compatibilityCapture(a.resolvedConfig()) && !a.compatibilityNotified {
 				a.compatibilityNotified = true
 				a.issue(locale.Text("Full · совместимость", "Full · compatibility"), locale.Text("Кадры передаются через CPU. Частота зависит от монитора и скорости копирования.", "Frames are transferred via the CPU. Frame rate depends on display refresh and copy speed."))
@@ -923,6 +1041,14 @@ func (a *application) frame() error {
 		var ready bool
 		acquireStarted := time.Now()
 		captured, ready, e = a.capture.Acquire()
+		if errors.Is(e, capture.ErrColorChanged) {
+			// A mode/white-level change retires the whole generation, including
+			// any pending readback. Acquire did not hand out a texture.
+			a.hide()
+			a.record("capture_color_changed", map[string]any{"previous_hdr_white": a.capture.HDRWhite()})
+			a.resetFrameMetrics()
+			return a.closeCapture()
+		}
 		capturedAt = time.Now()
 		acquireElapsed := time.Since(acquireStarted)
 		a.captureAcquireMS = float64(acquireElapsed.Nanoseconds()) / 1e6
@@ -943,9 +1069,16 @@ func (a *application) frame() error {
 		}
 		if !ready {
 			a.hide()
+			if a.noFrameSince.IsZero() {
+				a.noFrameSince = time.Now()
+			}
+			if frameTimedOut(a.noFrameSince, time.Now()) {
+				return errAutomaticNoFrames
+			}
 			a.setPhase("waiting-frame", locale.Text("Ожидается новый кадр Windows Graphics Capture", "Waiting for a new Windows Graphics Capture frame"))
 			return nil
 		}
+		a.noFrameSince = time.Time{}
 		if captured.Updated == 0 {
 			idleReuse, e = a.capture.CanReuseIdleFrame()
 			if e != nil {
@@ -1015,7 +1148,16 @@ func (a *application) frame() error {
 	}
 	submitBegin := time.Now()
 	frameTime := time.Since(a.start).Seconds()
-	a.renderer.Draw(render.Frame{Width: w, Height: h, Area: p.Area, SourceUV: p.SourceUV, Texture: captured.Texture, SourceSize: source.Size(), Time: frameTime, Effects: a.cfg.Effective(), Screen: a.cfg.EffectiveScreen(), Shader: a.shaderProgram, ShaderParams: a.cfg.Shader.Params}, full)
+	var hdrWhite float32
+	if full {
+		hdrWhite = a.capture.HDRWhite()
+		if hdrWhite > 0 {
+			if e = a.capture.BeginHDR(a.window.HWND, w, h); e != nil {
+				return errors.Join(e, release())
+			}
+		}
+	}
+	a.renderer.Draw(render.Frame{Width: w, Height: h, Area: p.Area, SourceUV: p.SourceUV, Texture: captured.Texture, SourceSize: source.Size(), Time: frameTime, Effects: a.cfg.Effective(), Screen: a.cfg.EffectiveScreen(), Shader: a.shaderProgram, ShaderParams: a.cfg.Shader.Params, HDRWhite: hdrWhite}, full)
 	if e = release(); e != nil {
 		return e
 	}
@@ -1035,6 +1177,9 @@ func (a *application) frame() error {
 	a.cpuWorkMS = float64(time.Since(begin).Nanoseconds()) / 1e6
 	wroteSnapshot := false
 	if a.snapshotPath != "" && !a.snapshotDone && full && captured.Updated != 0 && a.frameCount+1 >= a.snapshotAfter {
+		if hdrWhite > 0 {
+			return errors.New(locale.Text("PNG-снимки доступны только в SDR.", "PNG snapshots require SDR."))
+		}
 		if e = a.renderer.WriteSnapshot(a.snapshotPath); e != nil {
 			return fmt.Errorf(locale.Text("запись снимка Full: %w", "write Full snapshot: %w"), e)
 		}
@@ -1058,13 +1203,18 @@ func (a *application) frame() error {
 	}
 	// The first complete valid buffer is prepared before the surface is shown.
 	swapStarted := time.Now()
-	if e = a.window.Swap(); e != nil {
+	if hdrWhite > 0 {
+		e = a.capture.PresentHDR(!a.pacer.UsingTimer())
+	} else {
+		e = a.window.Swap()
+	}
+	if e != nil {
 		return e
 	}
 	presentedAt := time.Now()
 	a.swapMS = float64(presentedAt.Sub(swapStarted)) / float64(time.Millisecond)
 	if full {
-		// SwapBuffers can block inside the driver. Recheck before showing the
+		// Presentation can block inside the driver. Recheck before showing the
 		// surface or renewing cursor projection after that native call returns.
 		aligned, err := a.fullSourceAlignment(source, source)
 		if err != nil {
@@ -1097,17 +1247,28 @@ func (a *application) frame() error {
 			return a.finishCaptureRecoveryPause()
 		}
 	}
-	if !a.visible || !win32.Visible(a.window.HWND) {
+	shown := !a.visible || !win32.Visible(a.window.HWND)
+	if shown {
 		a.window.Show()
 		a.visible = true
 	}
+	if ok, err := a.ensureOverlayOrder(time.Now(), shown); !ok {
+		a.hide()
+		if err == nil {
+			a.setPhase("waiting-frame", locale.Text("Ждём показа эффекта поверх игры", "Waiting for the effect to appear above the game"))
+		}
+		return err
+	}
 	if full {
 		a.captureFramePresented(captured, time.Now())
+		a.automatic.presented(presentedAt)
 	}
 	a.observeFrameMetrics(presentedAt, captured, full, wroteSnapshot)
 	if a.pacer.Presented(presentedAt) {
 		a.api.DisableVSync()
 		a.record("pacing_fallback", "VSync did not pace eight consecutive frame intervals; using message-aware deadlines with swap interval 0")
+	} else if full && !a.disablePacingTrial && !a.pacingCompatibility && (a.pacingTrial.testing || !a.pacer.UsingTimer()) {
+		a.checkGPUCadence(presentedAt)
 	}
 	if a.sourceMotionPaused {
 		a.sourceMotionPaused = false
@@ -1126,7 +1287,7 @@ func (a *application) frame() error {
 		if full {
 			age = a.ageMS
 		}
-		if a.renderer.GPUTimeMS >= 0 {
+		if !a.gpuObservedAt.IsZero() && a.renderer.GPUTimeMS >= 0 {
 			gpu = a.renderer.GPUTimeMS
 		}
 		if compatibilityCapture(a.resolvedConfig()) && a.transferMetricsValid {
@@ -1245,6 +1406,10 @@ func (a *application) stopAndRestore() error {
 	return errors.Join(captureErr, a.restore())
 }
 func (a *application) emergency() error {
+	return a.stopFilter(false)
+}
+
+func (a *application) stopFilter(sessionOnly bool) error {
 	a.emergencyBarrier.advance() // cancel stale UI intent even if restore/save fails
 	if a.control != nil {
 		// Hotkeys, the native menu and IPC share this boundary. Otherwise a
@@ -1254,10 +1419,20 @@ func (a *application) emergency() error {
 	}
 	a.hide()
 	a.suspended = true
+	a.automatic = automaticWindow{paused: true}
 	a.cfg.Enabled = false
 	a.cfg.Aspect.Enabled = false
 	err := a.stopAndRestore()
-	a.setPhase("disabled", locale.Text("Аварийное отключение", "Emergency disable"))
+	if !sessionOnly && a.cfg.AutoWindow {
+		a.cfg = withoutAutomaticTarget(a.cfg)
+		a.cfg.AutoWindow = false
+		a.target = win32.Window{}
+	}
+	if sessionOnly {
+		a.setPhase("disabled", locale.Text("Эффект выключен", "Effect disabled"))
+	} else {
+		a.setPhase("disabled", locale.Text("Аварийное отключение", "Emergency disable"))
+	}
 	if err != nil {
 		a.lastError = err.Error()
 		a.setPhase("recovery-error", locale.Text("Оверлей скрыт; восстановление требует внимания", "Overlay hidden; recovery needs attention"))

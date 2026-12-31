@@ -15,11 +15,12 @@ const (
 // FrameRateContext describes the path that presented the measured frames.
 // The requested backend may be automatic, or capture may already be closed.
 type FrameRateContext struct {
-	WGCIntervalUS    int32  `json:"wgc_interval_us"` // read from the active Full capture
-	WGCSystemDefault bool   `json:"wgc_system_default,omitempty"`
-	Backend          string `json:"backend,omitempty"`
-	RefreshHz        uint32 `json:"refresh_hz"` // zero when the display mode was unavailable
-	Pacing           string `json:"pacing,omitempty"`
+	HDRWhite         float32 `json:"hdr_scrgb_white,omitempty"`
+	WGCIntervalUS    int32   `json:"wgc_interval_us"` // read from the active Full capture
+	WGCSystemDefault bool    `json:"wgc_system_default,omitempty"`
+	Backend          string  `json:"backend,omitempty"`
+	RefreshHz        uint32  `json:"refresh_hz"` // zero when the display mode was unavailable
+	Pacing           string  `json:"pacing,omitempty"`
 }
 
 func frameRateContext(full, compatibility, timer bool, refreshHz uint32) FrameRateContext {

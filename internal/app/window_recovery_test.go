@@ -3,6 +3,7 @@ package app
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -12,6 +13,73 @@ import (
 func recoveryFixture() windowRecoveryToken {
 	return windowRecoveryToken{Version: 1, Owner: recoveryProcess{100, 1000}, Target: recoveryProcess{200, 2000}, Window: 1234, Nonce: 5678,
 		Original: geometry.Rect{X: 100, Y: 100, W: 800, H: 639}, Client: geometry.Rect{X: -1200, Y: 31, W: 960, H: 720}, Placement: recoveryPlacement{ShowCommand: 1, Normal: [4]int32{100, 100, 900, 739}}}
+}
+
+func TestWindow43JournalAndMinimizedOwnership(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "window.json")
+	tok := recoveryFixture()
+	tok.Version = window43Record
+	for _, applied := range []bool{false, true} {
+		tok.Applied = applied
+		if applied {
+			tok.AppliedNormal = &[4]int32{-1223, -120, -247, 639}
+		}
+		if err := writeWindowRecovery(path, tok); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readWindowRecovery(path)
+		if err != nil || !reflect.DeepEqual(got, tok) {
+			t.Fatalf("4:3 journal round trip: %+v %v", got, err)
+		}
+	}
+	for i, damage := range []func(*windowRecoveryToken){
+		func(w *windowRecoveryToken) { w.Version = legacyWindow43 },
+		func(w *windowRecoveryToken) { w.Version = 4 },
+		func(w *windowRecoveryToken) { w.AppliedNormal = nil },
+		func(w *windowRecoveryToken) { w.AppliedNormal = &[4]int32{} },
+		func(w *windowRecoveryToken) { w.Applied = false },
+		func(w *windowRecoveryToken) { w.Client.W++ },
+		func(w *windowRecoveryToken) { w.FrameStyle = 1 },
+		func(w *windowRecoveryToken) { w.FrameExtended = 1 },
+		func(w *windowRecoveryToken) { w.Placement.ShowCommand = 2 },
+		func(w *windowRecoveryToken) { w.Placement.Normal = [4]int32{} },
+	} {
+		bad := tok
+		damage(&bad)
+		if bad.validate() == nil {
+			t.Fatalf("bad journal %d accepted", i)
+		}
+	}
+	for _, originalShow := range []uint32{1, 3} {
+		tok.Placement.ShowCommand = originalShow
+		tok.Placement.Flags = 1
+		if got := tok.restorePlacement43(false); got != tok.Placement {
+			t.Fatal("original placement was modified")
+		}
+		got := tok.restorePlacement43(true)
+		if got.ShowCommand != 2 || got.Normal != tok.Placement.Normal || (got.Flags&2 != 0) != (originalShow == 3) || got.Flags&1 == 0 {
+			t.Fatalf("lost original placement while minimized: %+v", got)
+		}
+	}
+	for _, show := range []uint32{1, 2, 3} {
+		p := recoveryPlacement{ShowCommand: show, Normal: *tok.AppliedNormal}
+		client := tok.Client
+		if show == 2 {
+			client = geometry.Rect{X: -32000, Y: -32000}
+		}
+		if tok.ownsWindow43(p, client) != (show != 3) {
+			t.Fatalf("incorrect ownership of show=%d", show)
+		}
+		changed := p
+		changed.Normal[0]++
+		if tok.ownsWindow43(changed, client) {
+			t.Fatal("assumed ownership after an external move")
+		}
+		client.X++
+		if show != 2 && tok.ownsWindow43(p, client) {
+			t.Fatal("assumed ownership after a client change")
+		}
+	}
 }
 
 func TestRecoveryJournalAtomicRoundTripAndMalformedData(t *testing.T) {

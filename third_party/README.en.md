@@ -38,3 +38,7 @@ to run the pinned Tauri CLI during builds, but not to run the application.
 
 The published 0.3.4 package still contains a `licenses/npm` directory with notices
 from the former panel. The React panel itself is not included in that package.
+
+## ReShade add-on
+
+Builds with `LumaTape.addon64` use the [ReShade 6.9.1 SDK](https://github.com/crosire/reshade/tree/v6.9.1/include) under BSD-3-Clause. The license is in `third_party/ReShade-SDK-LICENSE.md` in the repository and `licenses/native/ReShade-SDK-LICENSE.md` in the ZIP. ReShade distributes its installer and runtime separately.

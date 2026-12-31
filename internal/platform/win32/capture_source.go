@@ -36,7 +36,35 @@ func (w sourceWindowInfo) captureAllowed() bool {
 	return true
 }
 
-func (w sourceWindowInfo) listed() bool {
+func (w sourceWindowInfo) topLevelApp() bool {
 	return w.captureAllowed() && w.visible && !w.owned && !w.cloaked &&
-		w.processID != 0 && w.processID != w.currentProcessID && w.title != ""
+		w.processID != 0 && w.processID != w.currentProcessID
+}
+
+func (w sourceWindowInfo) listed() bool {
+	return w.topLevelApp() && strings.TrimSpace(w.title) != ""
+}
+
+// Automatic selection has a narrower boundary than manual selection. An
+// Explorer folder is an app window; the task switcher and Start UI are not.
+// Neither window titles nor a fullscreen-looking rectangle identify a game.
+func (w sourceWindowInfo) automatic(controller uint32, image string) bool {
+	if !w.topLevelApp() || w.processID == controller || w.style&0x20000000 != 0 { // WS_MINIMIZE
+		return false
+	}
+	switch strings.ToLower(w.className) {
+	case "#32768", "#32770", "multitaskingviewframe", "xamlexplorerhostislandwindow",
+		"taskswitcherwnd", "tasklistthumbnailwnd", "tooltips_class32", "operationstatuswindow":
+		return false
+	}
+	switch strings.ToLower(image) {
+	case "", "shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe",
+		"searchapp.exe", "textinputhost.exe", "lockapp.exe", "logonui.exe", "consent.exe",
+		"credentialuibroker.exe", "securityhealthsystray.exe", "sihost.exe", "shellhost.exe",
+		"lumatape.exe", "lumatape-engine.exe", "lumatape-watchdog.exe":
+		return false
+	case "explorer.exe":
+		return strings.EqualFold(w.className, "CabinetWClass") || strings.EqualFold(w.className, "ExploreWClass")
+	}
+	return true
 }

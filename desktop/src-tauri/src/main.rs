@@ -12,6 +12,7 @@ mod testcard;
 mod tray;
 mod tray_model;
 mod updater;
+mod vulkan;
 use engine::Engine;
 use protocol::Request;
 use serde_json::Value;
@@ -209,7 +210,36 @@ fn engine_clean_exit(app: &tauri::AppHandle) {
         }
     });
 }
+// A side-by-side preview must never migrate the installed copy's profile.
+// Set this before starting Tauri or its workers so the engine and shader
+// folder agree. The shortcut takes no user-supplied path.
+#[cfg(windows)]
+fn use_preview_profile() -> std::io::Result<()> {
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| std::io::Error::other("LOCALAPPDATA"))?;
+    let profile = local.join("LumaTape Preview").join("profile");
+    std::fs::create_dir_all(&profile)?;
+    std::env::set_var("APPDATA", &profile);
+    std::env::set_var("LOCALAPPDATA", profile);
+    Ok(())
+}
+
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().skip(1).any(|s| s == "--preview-profile") {
+        if let Err(error) = use_preview_profile() {
+            let _ = native_dialog::show_error(
+                "LumaTape Preview",
+                &crate::localized!(
+                    "Не удалось открыть отдельный профиль. Проверь доступ к папке приложения. {error}",
+                    "Could not open the preview profile. Check access to the application folder. {error}"
+                ),
+            );
+            return;
+        }
+    }
     let builder =
         tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, _, _| {
             tray::show_existing(app);

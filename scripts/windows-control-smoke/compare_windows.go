@@ -25,8 +25,14 @@ import (
 func comparisonMode() string {
 	if len(os.Args) == 2 {
 		switch os.Args[1] {
+		case "--compare-borderless":
+			return "borderless"
 		case "--compare-cpu":
 			return "cpu"
+		case "--compare-fullscreen":
+			return "fullscreen"
+		case "--compare-fullscreen-cpu":
+			return "fullscreen-cpu"
 		case "--compare-gpu":
 			return "gpu"
 		}
@@ -46,7 +52,7 @@ func comparisonMode() string {
 }
 
 func compareMain(mode string) int {
-	err := compareCapture(mode == "cpu")
+	err := compareCapture(mode)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 	}
@@ -84,7 +90,7 @@ func checkDesktop() error {
 	return nil
 }
 
-func compareCapture(cpu bool) error {
+func compareCapture(mode string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -100,17 +106,36 @@ func compareCapture(cpu bool) error {
 	if err = checkDesktop(); err != nil {
 		return err
 	}
+	if mode == "borderless" {
+		dir, err := os.MkdirTemp("", "LumaTape-Borderless-")
+		if err != nil {
+			return err
+		}
+		fmt.Println(locale.Text("Тестовая сцена несколько раз развернётся на весь экран. Не переключайте окна.", "The test card will go fullscreen several times. Keep it in front."))
+		fmt.Println(locale.Text("Локальная папка проверки", "Local test directory"), dir)
+		if err := (captureRun{}).runFixture(exe, engine, card, dir, "borderless"); err != nil {
+			return err
+		}
+		fmt.Println(locale.Text("Окно и рамка восстановлены.", "Window placement and frame restored."), filepath.Join(dir, "borderless.json"))
+		return nil
+	}
+	cpu, fullscreen := mode == "cpu" || mode == "fullscreen-cpu", strings.HasPrefix(mode, "fullscreen")
 	runs := comparisonRuns[:]
 	prefix := "LumaTape-GPU-"
 	if cpu {
 		runs = []captureRun{{name: "cpu", cpu: true}}
 		prefix = "LumaTape-CPU-"
 	}
+	if fullscreen {
+		runs = []captureRun{{name: "fullscreen", cpu: cpu, fullscreen: true}}
+	}
 	out, err := os.MkdirTemp("", prefix)
 	if err != nil {
 		return err
 	}
-	if cpu {
+	if fullscreen {
+		fmt.Println(locale.Text("Проверка полноэкранного окна. Тестовая сцена свернётся и откроется снова. Не переключайте окна.", "Fullscreen test card. It will minimize and restore itself. Keep it in front during measurement."))
+	} else if cpu {
 		fmt.Println(locale.Text("Проверка CPU займёт около 30 секунд. Оставь тестовое окно на переднем плане.", "The CPU check takes about 30 seconds. Keep the test card in front."))
 	} else {
 		fmt.Println(locale.Text("Три прогона займут около полутора минут. Оставь тестовое окно на переднем плане.", "Three runs take about 90 seconds. Keep the test card in front."))
@@ -134,10 +159,10 @@ func compareCapture(cpu bool) error {
 		}
 		report = append(report, rows...)
 	}
-	if !cpu && (report[0].WgcUs < 0 || report[3].WgcUs < 0 || report[0].WgcUs == report[3].WgcUs) {
+	if len(runs) > 1 && (report[0].WgcUs < 0 || report[3].WgcUs < 0 || report[0].WgcUs == report[3].WgcUs) {
 		fmt.Println(locale.Text("Windows не подтвердила разницу интервалов захвата.", "Windows did not report two distinct capture intervals."))
 	}
-	if !cpu && report[3].Pacing == "timer" {
+	if len(runs) > 1 && report[3].Pacing == "timer" {
 		fmt.Println(locale.Text("Во втором прогоне уже работал таймер.", "The second run already used timer pacing."))
 	}
 	path := filepath.Join(out, "comparison.json")
@@ -149,12 +174,26 @@ func compareCapture(cpu bool) error {
 }
 
 func (r captureRun) measure(exe, engine, card, dir string) ([]comparisonRow, error) {
+	if err := r.runFixture(exe, engine, card, dir, "capture-health"); err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "capture-health-summary.json"))
+	if err != nil {
+		return nil, err
+	}
+	return r.rows(data)
+}
+
+func (r captureRun) runFixture(exe, engine, card, dir, testCase string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	test := exec.CommandContext(ctx, card, "--capture-smoke", "--smoke-fps", "240", "--width", "960", "--height", "720")
+	if r.fullscreen {
+		test.Args = append(test.Args, "--fullscreen")
+	}
 	test.Dir = filepath.Dir(card)
 	if err := test.Start(); err != nil {
-		return nil, err
+		return err
 	}
 	done := make(chan error, 1)
 	go func() { done <- test.Wait(); close(done) }()
@@ -165,7 +204,7 @@ func (r captureRun) measure(exe, engine, card, dir string) ([]comparisonRow, err
 	for {
 		select {
 		case <-done:
-			return nil, errors.New("test card exited before startup")
+			return errors.New("test card exited before startup")
 		default:
 		}
 		hwnd := win32.Foreground()
@@ -175,11 +214,17 @@ func (r captureRun) measure(exe, engine, card, dir string) ([]comparisonRow, err
 			}
 		}
 		if time.Now().After(deadline) {
-			return nil, errors.New(locale.Text("Тестовое окно не стало активным. Запусти проверку ещё раз и нажми на него.", "The test card was not active. Try again and click the test card."))
+			return errors.New(locale.Text("Тестовое окно не стало активным. Запусти проверку ещё раз и нажми на него.", "The test card was not active. Try again and click the test card."))
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	args := []string{"--case", "capture-health", "--engine", engine, "--target-pid", strconv.Itoa(test.Process.Pid), "--target-exe", card, "--output", dir, "--transfer", r.transfer()}
+	args := []string{"--case", testCase, "--engine", engine, "--target-pid", strconv.Itoa(test.Process.Pid), "--target-exe", card, "--output", dir}
+	if testCase == "capture-health" {
+		args = append(args, "--transfer", r.transfer())
+	}
+	if r.fullscreen {
+		args = append(args, "--fullscreen-resume")
+	}
 	if r.timer {
 		args = append(args, "--gpu-pacing", "timer")
 	}
@@ -189,27 +234,23 @@ func (r captureRun) measure(exe, engine, card, dir string) ([]comparisonRow, err
 	result, err := child.CombinedOutput()
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 		for _, line := range bytes.Split(result, []byte{'\n'}) {
 			var msg struct{ Event, Data string }
 			if json.Unmarshal(line, &msg) == nil && msg.Event == "failed" {
-				return nil, errors.New(msg.Data)
+				return errors.New(msg.Data)
 			}
 		}
-		return nil, err
+		return err
 	}
 	select {
 	case err := <-done:
 		if err != nil {
-			return nil, err
+			return err
 		}
 	case <-time.After(10 * time.Second):
-		return nil, errors.New("test card did not close")
+		return errors.New("test card did not close")
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "capture-health-summary.json"))
-	if err != nil {
-		return nil, err
-	}
-	return r.rows(data)
+	return nil
 }

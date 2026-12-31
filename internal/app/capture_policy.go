@@ -6,15 +6,33 @@ import (
 	"time"
 
 	"github.com/aiwaki/lumatape/internal/config"
+	"github.com/aiwaki/lumatape/internal/locale"
 	"github.com/aiwaki/lumatape/internal/platform/capture"
 )
+
+// Keep the capture boundary independent of host availability, title, focus
+// and retry state. An unmarked transfer is valid only for standalone CLI use.
+func windowCaptureAllowed(c config.Config, controlled bool) bool {
+	if c.Mode != "full" || controlled && !c.Capture.AllowWindowCapture {
+		return false
+	}
+	switch c.Capture.Transfer {
+	case config.TransferAuto, config.TransferGPU, config.TransferCompatibility:
+		return true
+	}
+	return false
+}
+
+func captureConsentError() error {
+	return errors.New(locale.Text("Захват окна выключен. Выберите его в настройках производительности.", "Window capture is off. Select it in Performance."))
+}
 
 func validateSnapshotRequest(c config.Config, path string, after, maxFrames int) error {
 	if path == "" {
 		return nil
 	}
-	if c.Mode != "full" {
-		return fmt.Errorf("--snapshot requires --mode full; Lightweight cannot provide an image of the game")
+	if !windowCaptureAllowed(c, false) {
+		return fmt.Errorf("--snapshot requires --mode full and window capture (--capture-transfer auto, gpu or compatibility)")
 	}
 	if after < 1 || (maxFrames > 0 && after > maxFrames) {
 		return fmt.Errorf("--snapshot-after-frames must be positive and no larger than --frames")
@@ -53,6 +71,15 @@ func shouldFallbackCapture(preference, attempted string, err error) bool {
 	if preference != config.TransferAuto || attempted != config.TransferGPU || err == nil {
 		return false
 	}
+	if isMissingGPUInterop(err) {
+		return true
+	}
 	var backend *BackendUnavailableError
-	return isMissingGPUInterop(err) || (errors.As(err, &backend) && backend.Code == "gpu_interop_unavailable")
+	if errors.As(err, &backend) {
+		switch backend.Code {
+		case "gpu_interop_unavailable", "hdr_gpu_interop_unavailable", "bgra_sharing_unavailable":
+			return true
+		}
+	}
+	return false
 }

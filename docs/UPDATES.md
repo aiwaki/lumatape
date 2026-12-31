@@ -34,17 +34,24 @@
 base64, полученное от Tauri signer.
 
 Перед релизом согласованно обновите версию в Cargo.toml, package.json и
-tauri.conf.json. Приведённые ниже команды — примеры для версии 0.3.1; для нового
+tauri.conf.json. Приведённые ниже команды — примеры для версии 0.3.7; для нового
 выпуска укажите его версию и время публикации. На Windows-хосте сборки должны быть
 доступны обычные нативные зависимости, инструменты NSIS и пакет Python
 `cryptography`:
+
+Для релиза соберите нативные компоненты с `LUMATAPE_BUILD_ADDON=ON`,
+`LUMATAPE_RESHADE_SDK=<путь к include ReShade 6.9.1>` и `LUMATAPE_BUILD_VULKAN=ON`.
+После `cmake --install` в каталоге установки должны быть
+`add-ons/LumaTape.addon64` и `vulkan/lumatape_vulkan.dll`. Оба файла и
+лицензии входят в установщик и ZIP. Сам ReShade устанавливается отдельно.
 
 ```powershell
 # TAURI_SIGNING_PRIVATE_KEY and, if needed, TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 # are already supplied by the release owner; do not put them in command history.
 ./scripts/build-update.ps1 -PublicKeyFile C:\release-keys\lumatape.pub `
-  -PublishedAt '2026-10-08T00:00:00Z' -Version '0.3.1' `
+  -PublishedAt '2026-10-08T00:00:00Z' -Version '0.3.7' `
   -Commit '<source-commit>' -BuildTime '<build-time>' `
+  -Addon '<native-input>/add-ons/LumaTape.addon64' -VulkanLayer '<native-input>/vulkan/lumatape_vulkan.dll' `
   -NativeFrom '<native-input>' -LicenseFrom '<license-input>'
 ```
 
@@ -54,7 +61,7 @@ tauri.conf.json. Приведённые ниже команды — пример
 ```sh
 # Signing environment supplied privately; never commit the private key.
 # LUMATAPE_COMMIT and LUMATAPE_BUILD_TIME identify the source and UTC build time.
-sh scripts/build-update.sh /absolute/native-install 0.3.1
+sh scripts/build-update.sh /absolute/native-install 0.3.7
 ```
 
 Кросс-сборка использует файл `desktop/src-tauri/updater.pub` из репозитория. Оба
@@ -71,9 +78,9 @@ Windows.
 
 ```sh
 python3 scripts/prepare-update.py \
-  --installer LumaTape_0.3.1_x64-setup.exe \
-  --signature LumaTape_0.3.1_x64-setup.exe.sig \
-  --public-key lumatape.pub --version 0.3.1 \
+  --installer LumaTape_0.3.7_x64-setup.exe \
+  --signature LumaTape_0.3.7_x64-setup.exe.sig \
+  --public-key lumatape.pub --version 0.3.7 \
   --published-at 2026-10-08T00:00:00Z --output new-update-index
 ```
 

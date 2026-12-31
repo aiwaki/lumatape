@@ -56,6 +56,15 @@ func recoverInterruptedWindow(path string) error {
 		targetSame = alive && created == t.Target.Created
 	}
 	markerSame := targetSame && win32.HasRecoveryMarker(hwnd, t.Nonce)
+	w := &nativeWindowMutation{target: win32.Window{Handle: hwnd, PID: t.Target.PID}, recoveryPath: path, token: t, fullscreen: t.Version == fullscreenRecord}
+	if t.Version == fullscreenRecord || t.Version == window43Record && t.Applied {
+		if markerSame {
+			if err := w.RestoreCommittedPlacement(); err != nil {
+				return err
+			}
+		}
+		return w.Clear()
+	}
 	var outer, client geometry.Rect
 	if markerSame {
 		if outer, err = win32.WindowBounds(hwnd); err != nil {
@@ -97,11 +106,36 @@ func recoverInterruptedWindow(path string) error {
 			return err
 		}
 	}
-	if err = os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	return w.Clear()
+}
+
+// Live undo and restart recovery both read the placement twice. A late move,
+// maximize or restore between these checks must not be overwritten.
+func restoreWindow43Token(t windowRecoveryToken) error {
+	hwnd := uintptr(t.Window)
+	owned := func() bool {
+		return win32.SameProcess(hwnd, t.Target.PID) && win32.HasRecoveryMarker(hwnd, t.Nonce)
+	}
+	if !owned() {
+		return nil
+	}
+	now, err := win32.SaveWindowState(hwnd)
+	if err != nil {
 		return err
 	}
-	win32.RemoveRecoveryMarker(hwnd, t.Nonce)
-	return nil
+	minimized := now.Placement.ShowCommand == 2
+	var client geometry.Rect
+	if !minimized {
+		client, err = win32.ClientBounds(hwnd)
+		if err != nil {
+			return err
+		}
+	}
+	if !t.ownsWindow43(encodeRecoveryPlacement(now), client) {
+		return nil // the game or user changed the window
+	}
+	t.Placement = t.restorePlacement43(minimized)
+	return win32.RestoreOwnedWindowState(hwnd, now, client, decodeRecoveryState(t), owned)
 }
 
 func encodeRecoveryPlacement(s win32.WindowState) recoveryPlacement {

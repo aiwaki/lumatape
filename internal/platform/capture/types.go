@@ -2,6 +2,24 @@
 // choice. The GPU path never falls back to CPU implicitly.
 package capture
 
+import "errors"
+
+// ErrColorChanged requests a clean reopen without transferring GL ownership.
+var ErrColorChanged = errors.New("source display color changed")
+
+func acquiredFrame(result int32, f Frame) (Frame, bool, error) {
+	switch result {
+	case 0:
+		return Frame{}, false, nil
+	case 1:
+		return f, true, nil
+	case 2:
+		return Frame{}, false, ErrColorChanged
+	default:
+		return Frame{}, false, errors.New("unsupported capture result")
+	}
+}
+
 type Transfer uint32
 
 const (

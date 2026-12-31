@@ -39,3 +39,27 @@ func TestLocalizedFailuresKeepProtocolAndOriginalCause(t *testing.T) {
 		})
 	}
 }
+
+func TestDisplayFailuresKeepNativeCauseOutOfUI(t *testing.T) {
+	for _, language := range []string{"ru", "en"} {
+		t.Setenv(locale.Environment, language)
+		for _, tc := range []struct{ native, code, ru, en string }{
+			{"capture open: Full mode supports SDR only; HDR/Advanced Color is enabled on a source display", "capture_color_legacy", "Старая библиотека", "older capture library"},
+			{"capture frame: Cannot determine source display color mode: no visible monitor", "display_color_unknown", "один монитор", "one monitor"},
+			{"capture open: Cannot prepare HDR capture on a source display: FP16 GPU interop unavailable", "hdr_gpu_interop_unavailable", "переносом через CPU", "CPU transfer"},
+			{"HDR present: Cannot prepare HDR output (HRESULT -1)", "hdr_unavailable", "видеодрайвер", "graphics driver"},
+			{"capture open: Cannot prepare HDR capture on a source display (HRESULT -2)", "hdr_unavailable", "видеодрайвер", "graphics driver"},
+		} {
+			cause := errors.New(tc.native)
+			err := displayFailure(cause)
+			failure := mutationFailure(err, false)
+			if failure.Code != tc.code || !errors.Is(err, cause) || !strings.Contains(failure.Message, locale.Text(tc.ru, tc.en)) || strings.Contains(failure.Message, "HRESULT") || strings.Contains(failure.Message, "capture open") || isMissingGPUInterop(err) {
+				t.Fatalf("%s: %s: %+v", language, tc.native, failure)
+			}
+		}
+	}
+	other := errors.New("GPU removed")
+	if displayFailure(other) != other || displayFailure(nil) != nil {
+		t.Fatal("unrelated error reclassified")
+	}
+}

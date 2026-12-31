@@ -39,3 +39,7 @@ React, Radix, Lucide, Tailwind, shadcn/ui и шрифт Mona Sans относят
 
 В опубликованном комплекте 0.3.4 ещё есть папка `licenses/npm` с уведомлениями
 прежней панели. Самой React-панели в этом комплекте нет.
+
+## Дополнение для ReShade
+
+Сборки с `LumaTape.addon64` используют [ReShade SDK 6.9.1](https://github.com/crosire/reshade/tree/v6.9.1/include) по лицензии BSD-3-Clause. В исходниках текст лицензии хранится в `third_party/ReShade-SDK-LICENSE.md`, в ZIP — в `licenses/native/ReShade-SDK-LICENSE.md`. Установщик и движок ReShade распространяются отдельно.

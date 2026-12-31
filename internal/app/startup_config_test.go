@@ -19,7 +19,12 @@ func TestFirstDesktopProfileStartsDisabledWithoutChangingCLI(t *testing.T) {
 		}
 		want.Enabled = !controlled
 		if controlled {
-			want.Capture.Transfer = config.TransferAuto
+			want.AutoWindow = true
+			want.Preset = "VHS Tape"
+			want.Effects, _ = config.Preset(want.Preset)
+			want.Mode = "full"
+			want.Target = config.Target{Kind: "window"}
+			want.Capture.Transfer = config.TransferDirect
 			want.Hotkeys = config.Hotkeys{Toggle: "Ctrl+Shift+9", Emergency: "Ctrl+Shift+0"}
 		}
 		if got != want {
@@ -47,6 +52,7 @@ func TestDesktopStartupPreservesExistingProfilesAndErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, controlled := range []bool{false, true} {
+			want.AutoWindow = controlled && !want.Enabled
 			got, err := loadStartupConfig(path, controlled)
 			if err != nil || got != want {
 				t.Fatalf("existing profile changed for controlled=%v: %s, got=%+v err=%v", controlled, data, got, err)

@@ -30,6 +30,7 @@ func (a *application) captureObservation(f capture.Frame, ready bool) map[string
 		d["transfer_stats_observed_at"] = a.transferStatsObservedAt
 	}
 	if a.capture != nil {
+		d["hdr_scrgb_white"] = a.capture.HDRWhite()
 		s, err := a.capture.Telemetry()
 		if err != nil {
 			d["capture_telemetry_error"] = err.Error()

@@ -31,7 +31,7 @@ jobs:
         run: npm --prefix desktop run test:settings
       - name: Packaging, signed update admission and dependency license tests
         run: |
-          python3 -m unittest discover -s scripts -p 'test_package_desktop.py'
+          python3 -m unittest discover -s scripts -p 'test_package_*.py'
           python3 -m unittest discover -s scripts -p 'test_prepare_update.py'
           python3 -m unittest discover -s desktop/scripts -p 'test_*licenses.py'
   windows-build:

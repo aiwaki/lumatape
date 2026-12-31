@@ -55,6 +55,9 @@ func (a *application) updateProjectedPointer(p presentation, source geometry.Siz
 // presented mapping. Prepare it before opening capture so cold initialization
 // cannot expire the only first frame of a static source.
 func (a *application) ensureProjectedPointer() error {
+	if !windowCaptureAllowed(a.cfg, a.controllerPID != 0) {
+		return captureConsentError()
+	}
 	if a.pointerSession == nil {
 		session, err := pointer.Start(filepath.Join(a.directory, "lumatape-watchdog.exe"))
 		if err != nil {

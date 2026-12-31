@@ -27,7 +27,7 @@ func TestControlledTrayHasNoIconButRetainsControllerEvents(t *testing.T) {
 	}
 	call("SendMessageW", hwnd, 0x8001, 0, 0x205)
 	call("SendMessageW", hwnd, tray.taskbarMessage, 0, 0)
-	if len(tray.Events()) != 0 || tray.icon.Icon != 0 || tray.icon.Flags != 0 {
+	if events, _ := tray.Events(); len(events) != 0 || tray.icon.Icon != 0 || tray.icon.Flags != 0 {
 		t.Fatal("legacy icon callback/Explorer restart affected controlled mode")
 	}
 	// No global keyboard input: exercise the exact controller dispatch with
@@ -36,7 +36,7 @@ func TestControlledTrayHasNoIconButRetainsControllerEvents(t *testing.T) {
 	call("SendMessageW", hwnd, 0x312, 101, 0)
 	call("SendMessageW", hwnd, 0x312, 102, 0)
 	call("SendMessageW", hwnd, 0x8002, 0, 0)
-	if got := tray.Events(); !reflect.DeepEqual(got, []int{EventToggle, EventEmergency, EventSettings}) {
+	if got, _ := tray.Events(); !reflect.DeepEqual(got, []int{EventToggle, EventEmergency, EventSettings}) {
 		t.Fatalf("controller events: %v", got)
 	}
 	if tray.LastToggle != 1 || tray.LastEmergency != 1 {
@@ -46,7 +46,7 @@ func TestControlledTrayHasNoIconButRetainsControllerEvents(t *testing.T) {
 		t.Fatal("session shutdown was not acknowledged")
 	}
 	call("SendMessageW", hwnd, 0x16, 1, 0)
-	if got := tray.Events(); !reflect.DeepEqual(got, []int{EventEmergency, EventQuit}) {
+	if got, _ := tray.Events(); !reflect.DeepEqual(got, []int{EventSessionEnd, EventQuit}) {
 		t.Fatalf("session recovery events: %v", got)
 	}
 	tray.Close()

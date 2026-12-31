@@ -97,7 +97,7 @@ func runInputHelper(helper, target string, pid uint32, action, keys, name, dir s
 
 func observation(s snapshot) inputObservation {
 	enabled, _ := s.Config["enabled"].(bool)
-	return inputObservation{Registered: s.Hotkeys.Registered, ConfigEnabled: enabled, RuntimeEnabled: s.Runtime.Enabled,
+	return inputObservation{SurfaceVisible: s.Runtime.SurfaceVisible, EffectActive: s.Runtime.EffectActive, Registered: s.Hotkeys.Registered, ConfigEnabled: enabled, RuntimeEnabled: s.Runtime.Enabled,
 		FormatRequested: s.Runtime.FormatRequested, FormatActive: s.Runtime.FormatActive, RecoveryPending: s.Runtime.RecoveryPending,
 		Toggle: s.Hotkeys.Toggle, Emergency: s.Hotkeys.Emergency, Sequence: s.EmergencySequence, Backend: s.Runtime.Backend,
 		Phase: s.Runtime.Phase, EffectiveIntensity: s.Runtime.EffectiveIntensity}
@@ -278,5 +278,91 @@ func runInputCase(p *peer, target source, hwnd uintptr, original rect, applied s
 		return err
 	}
 	emit("input_quit_cleanup_ack_and_exit0_verified", true)
+	return nil
+}
+
+// A plain test card has no in-game module. On first run even an active
+// source must stay unfiltered until the helper explicitly requests capture.
+func firstShortcut(p *peer, target source, hwnd uintptr, initial snapshot, helper, exe, dir string) error {
+	if err := verifyDirectWaiting(initial.Config, observation(initial), initial.Source != nil); err != nil {
+		return err
+	}
+	if _, err := runInputHelper(helper, exe, target.PID, "foreground", "", "first-focus", dir); err != nil {
+		return err
+	}
+	// Cover two foreground stabilization intervals before opting in.
+	until := time.Now().Add(700 * time.Millisecond)
+	for {
+		fg, _, _ := user32.NewProc("GetForegroundWindow").Call()
+		if fg != hwnd {
+			return errors.New("test card lost foreground during first-run check")
+		}
+		current, err := currentSnapshot(p)
+		if err != nil {
+			return err
+		}
+		if err = verifyDirectWaiting(current.Config, observation(current), current.Source != nil); err != nil {
+			return err
+		}
+		if !equalConfig(current.Config, initial.Config) || current.EmergencySequence != initial.EmergencySequence || current.Hotkeys != initial.Hotkeys {
+			return errors.New("unexpected command or settings change while waiting for the game")
+		}
+		if time.Now().After(until) {
+			if err = saveCapabilityEvidence(dir, "first-run-direct", current); err != nil {
+				return err
+			}
+			break
+		}
+		time.Sleep(75 * time.Millisecond)
+	}
+	cfg := cloneMap(initial.Config)
+	cfg["capture"] = captureChoice("auto")
+	cfg["enabled"], cfg["auto_window"] = true, false
+	cfg["target"] = map[string]any{"kind": "window", "window_title": target.Title, "monitor": 0}
+	if _, err := p.request("apply", map[string]any{"config": cfg, "source": target, "expected_config": initial.Config, "expected_emergency_sequence": initial.EmergencySequence}); err != nil {
+		return err
+	}
+	emit("direct_wait_then_explicit_capture", true)
+	for i, enabled := range []bool{true, false, true, false} {
+		name := []string{"automatic", "first-off", "first-on", "second-off"}[i]
+		if i != 0 {
+			if _, err := runInputHelper(helper, exe, target.PID, "keys", "ctrl+shift+9", name, dir); err != nil {
+				return err
+			}
+			if !enabled {
+				time.Sleep(650 * time.Millisecond)
+			} // longer than the foreground settle interval
+		}
+		deadline := time.Now().Add(12 * time.Second)
+		for {
+			reply, err := p.request("snapshot", map[string]any{})
+			if err != nil {
+				return err
+			}
+			current, err := decodeSnapshot(reply.Result)
+			if err != nil {
+				return err
+			}
+			got := observation(current)
+			count := initial.Hotkeys.Toggle + uint64(i)
+			if got.Toggle > count || got.Emergency != initial.Hotkeys.Emergency || got.Sequence != initial.EmergencySequence || i > 0 && current.Source != nil && current.Source.ID != target.ID {
+				return fmt.Errorf("%s unexpected input or source", name)
+			}
+			backend := got.Backend
+			full := backend == "full-gpu" || backend == "full-compatibility"
+			phase := enabled && full && got.Phase == "active" || !enabled && backend == "" && got.Phase == "disabled"
+			if phase && got.Registered && got.Toggle == count && current.Source != nil && current.Source.ID == target.ID && got.SurfaceVisible == enabled && got.EffectActive == enabled && got.RuntimeEnabled == enabled && got.ConfigEnabled == enabled && !got.FormatRequested && !got.RecoveryPending && captureSelected(current.Config, "auto") && current.Config["preset"] == "VHS Tape" && current.Config["auto_window"] == false {
+				if err := os.WriteFile(filepath.Join(dir, name+"-snapshot.json"), reply.Result, 0600); err != nil {
+					return err
+				}
+				emit(name+"_verified", map[string]any{"backend": backend, "visible": got.SurfaceVisible, "received": got.Toggle})
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("%s first-run shortcut did not settle: %+v", name, got)
+			}
+			time.Sleep(80 * time.Millisecond)
+		}
+	}
 	return nil
 }

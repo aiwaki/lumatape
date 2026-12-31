@@ -7,17 +7,24 @@ import (
 	"github.com/aiwaki/lumatape/internal/config"
 )
 
-// A new desktop user chooses a source and applies settings before the real
-// filter runs. Existing profiles, including ones with omitted fields, retain
-// their saved/default interpretation. Native CLI first-launch defaults remain
-// unchanged. The startup caller persists this initial profile in its normal path.
+// The automatic desktop profile is armed, but no filter runs on the desktop.
+// CLI defaults and existing explicit choices are independent of this policy.
 func loadStartupConfig(path string, controlled bool) (config.Config, error) {
-	c, err := config.LoadExisting(path)
+	load := config.LoadExisting
+	if controlled {
+		load = config.LoadDesktop
+	}
+	c, err := load(path)
 	if errors.Is(err, os.ErrNotExist) {
 		c = config.Default()
 		if controlled {
 			c.Enabled = false
-			c.Capture.Transfer = config.TransferAuto
+			c.AutoWindow = true
+			c.Mode = "full"
+			c.Target = config.Target{Kind: "window"}
+			c.Preset = "VHS Tape"
+			c.Effects, _ = config.Preset(c.Preset)
+			c.Capture.Transfer = config.TransferDirect
 			c.Hotkeys = config.Hotkeys{Toggle: "Ctrl+Shift+9", Emergency: "Ctrl+Shift+0"}
 		}
 		return c, nil

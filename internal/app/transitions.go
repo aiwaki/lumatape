@@ -13,6 +13,12 @@ type transitionPlan struct {
 	Source, Capture, Hotkeys, RestoreFormat, ApplyWindow, ApplySystem bool
 }
 
+// Only defer a capture probe. Mutations of the game or display must still
+// be validated immediately, and a dead source must fail the request.
+func waitForRestoredSource(p transitionPlan, live, visible, empty bool) bool {
+	return live && !p.ApplyWindow && !p.ApplySystem && (!visible || empty)
+}
+
 func planTransition(current, next config.Config, explicitGeometry bool) (transitionPlan, error) {
 	if err := next.Validate(); err != nil {
 		return transitionPlan{}, err
@@ -37,8 +43,8 @@ func deferMissingCapture(p transitionPlan, current, next config.Config, controll
 		!current.Enabled && !next.Enabled && !current.Aspect.Enabled && !next.Aspect.Enabled
 }
 
-// The tray encodes a fresh desktop profile as overlay+auto until a window
-// has been chosen. Explicit Lightweight uses overlay+gpu. Keep CLI semantics.
+// Legacy overlay+auto may promote to Full only with the same explicit
+// capture consent as a backend change. Keep standalone CLI semantics.
 func toggleDraft(current config.Config, suspended, controlled, live bool) (config.Config, error) {
 	next := current
 	next.Enabled = suspended || !current.Enabled
@@ -47,7 +53,7 @@ func toggleDraft(current config.Config, suspended, controlled, live bool) (confi
 			return current, fmt.Errorf(locale.Text("Сначала выберите окно игры в LumaTape.", "Select a game window in LumaTape first."))
 		}
 		next.Effects.Intensity = 1
-		if next.Mode == "overlay" && next.Capture.Transfer == config.TransferAuto {
+		if next.Mode == "overlay" && next.Capture.Transfer == config.TransferAuto && next.Capture.AllowWindowCapture {
 			next.Mode = "full"
 		}
 	}
@@ -100,6 +106,7 @@ type RuntimeStatus struct {
 	RequestedMode      string                `json:"requested_mode"`
 	RequestedTransfer  string                `json:"requested_transfer"`
 	Backend            string                `json:"backend"`
+	HDRWhite           float32               `json:"hdr_scrgb_white,omitempty"` // 1.0 = 80 nits. Only while presenting HDR.
 	Phase              string                `json:"phase"`
 	Reason             string                `json:"reason"`
 	LastError          string                `json:"last_error"`
@@ -113,6 +120,8 @@ type RuntimeStatus struct {
 	GPU                CapabilityStatus      `json:"gpu"`
 	Compatibility      CapabilityStatus      `json:"compatibility"`
 	FormatMethod       string                `json:"format_method"`
+	FullscreenOwned    bool                  `json:"fullscreen_owned"`
+	FullscreenActive   bool                  `json:"fullscreen_active"`
 	FormatRequested    bool                  `json:"format_requested"`
 	FormatActive       bool                  `json:"format_active"`
 	FormatReason       string                `json:"format_reason,omitempty"`
@@ -135,6 +144,7 @@ func (s *RuntimeStatus) observePresentation(surfaceVisible, suspended bool) {
 	s.SurfaceVisible = surfaceVisible
 	if !surfaceVisible {
 		s.Backend = ""
+		s.HDRWhite = 0
 		if s.FormatMethod == "mask" {
 			s.FormatActive = false
 		}
@@ -152,3 +162,9 @@ func (e *AppliedSettingsError) Error() string {
 	return locale.Text("настройки применены, но не сохранены: ", "settings applied but not saved: ") + e.Err.Error()
 }
 func (e *AppliedSettingsError) Unwrap() error { return e.Err }
+
+// Never take over an active overlay or carry a geometry lease to another
+// window. A closed source can still have Enabled=true while waiting.
+func canPickForeground(c config.Config, controlled, live, recovery bool) bool {
+	return controlled && !live && !recovery && !c.Aspect.Enabled && (c.Target.Kind == "window" || !c.Enabled)
+}

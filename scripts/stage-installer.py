@@ -12,7 +12,7 @@ PACKAGE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PACKAGE)
 
 
-def stage(licenses):
+def stage(licenses, addon=None, vulkan_layer=None):
     # NSIS embeds these resources independently of portable packaging. Refuse
     # an old capture DLL before replacing support or building an installer.
     PACKAGE.check_capture_abi(ROOT / 'desktop/src-tauri/resources/engine/lumatape_capture.dll')
@@ -22,6 +22,12 @@ def stage(licenses):
         ready = Path(temporary) / 'support'
         ready.mkdir()
         PACKAGE.copy_support_files(ready, licenses)
+        # Tauri maps support/ to the installation root. Share the portable
+        # package's paths, binary checks and notices for both modules.
+        if addon:
+            PACKAGE.stage_addon(ready, addon)
+        if vulkan_layer:
+            PACKAGE.stage_vulkan(ready, vulkan_layer, None)
         # Only this generated staging directory is replaced, after validation.
         if output.is_symlink():
             raise ValueError('Installer staging must not be a symlink')
@@ -34,4 +40,7 @@ def stage(licenses):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--licenses', required=True, type=Path)
-    stage(parser.parse_args().licenses.resolve())
+    parser.add_argument('--addon', type=Path)
+    parser.add_argument('--vulkan-layer', type=Path)
+    args = parser.parse_args()
+    stage(args.licenses.resolve(), args.addon, args.vulkan_layer)

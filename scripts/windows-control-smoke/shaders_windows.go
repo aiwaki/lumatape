@@ -202,7 +202,7 @@ func runShadersCase(p *peer, target source, hwnd uintptr, original rect, initial
 	emit("shader_import_duplicate_library_source_verified", map[string]any{"shader": imported, "library_count": len(items)})
 	// Auto is an explicit requested mode; this fixture proves its reported
 	// resolution to compatibility only on a known unsupported-interop machine.
-	cfg["capture"] = map[string]any{"transfer": "auto"}
+	cfg["capture"] = captureChoice("auto")
 	cfg["shader"] = shaderChoice(amber)
 	reply, err := p.request("apply", map[string]any{"config": cfg, "source": target, "expected_emergency_sequence": initial.EmergencySequence})
 	if err != nil {

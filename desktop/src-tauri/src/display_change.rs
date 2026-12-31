@@ -65,6 +65,8 @@ mod tests {
             "effects-folder",
             "details",
             "model:power",
+            "model:fullscreen:on",
+            "model:fullscreen:off",
             "model:format:system",
             "model:format:window",
             "model:preset:VHS Tape",

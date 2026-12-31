@@ -6,6 +6,40 @@ import (
 	"github.com/aiwaki/lumatape/internal/locale"
 )
 
+const (
+	EventMenu       = 1
+	EventToggle     = 2
+	EventEmergency  = 3
+	EventQuit       = 4
+	EventSettings   = 5
+	EventSessionEnd = 6
+)
+
+// ActionBatch gives stop/quit priority over commands from the same
+// message pump. A late F9 must not immediately undo an emergency stop.
+func ActionBatch(events []int) []int {
+	var stop, quit, sessionEnd bool
+	for _, event := range events {
+		stop = stop || event == EventEmergency
+		sessionEnd = sessionEnd || event == EventSessionEnd
+		quit = quit || event == EventQuit
+	}
+	switch {
+	case stop && quit:
+		return []int{EventEmergency, EventQuit}
+	case stop:
+		return []int{EventEmergency}
+	case sessionEnd && quit:
+		return []int{EventSessionEnd, EventQuit}
+	case sessionEnd:
+		return []int{EventSessionEnd}
+	case quit:
+		return []int{EventQuit}
+	default:
+		return events
+	}
+}
+
 type keyChord struct{ mods, key uint32 }
 type keyBinding struct {
 	chord     keyChord
@@ -22,7 +56,7 @@ func (s *hotkeySet) replace(toggle, emergency keyChord, register func(int, keyCh
 	if toggle == emergency {
 		return fmt.Errorf(locale.Text("переключение и аварийное отключение требуют разных сочетаний", "toggle and emergency disable require different shortcuts"))
 	}
-	want := []keyBinding{{chord: toggle, event: 2}, {chord: emergency, event: 3}}
+	want := []keyBinding{{chord: toggle, event: EventToggle}, {chord: emergency, event: EventEmergency}}
 	added := []int{}
 	if s.nextID < 100 {
 		s.nextID = 100

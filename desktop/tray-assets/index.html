@@ -41,13 +41,16 @@
     <section id="game" role="tabpanel" aria-labelledby="tab-game">
       <div class="field-head">
         <label for="source" data-i18n="window"></label>
-        <button data-action="testcard" class="quiet" data-i18n="testcard"></button>
+        <button id="testcard" data-action="testcard" class="quiet"></button>
       </div>
       <div class="inline">
         <span class="choice"><select id="source" aria-describedby="source-help" disabled></select></span>
         <button id="refresh" class="icon" data-label="refresh"></button>
       </div>
-      <p id="source-help" class="hint"></p>
+      <div class="source-guide">
+        <p id="source-help" class="hint"></p>
+        <button id="module-help" class="link" data-goto="performance" data-i18n="addonHelp" hidden></button>
+      </div>
       <div class="tuner">
         <div class="signal-controls">
           <div>
@@ -56,7 +59,7 @@
           </div>
           <div>
             <label for="shape" data-i18n="shape"></label>
-            <span class="choice"><select id="shape" disabled></select></span>
+            <span class="choice"><select id="shape" aria-describedby="cursor-note" disabled></select></span>
           </div>
           <button data-action="import" class="quiet" data-i18n="import"></button>
         </div>
@@ -74,6 +77,7 @@
         </figure>
         <p class="hint" id="sample-missing" hidden></p>
       </div>
+      <p id="cursor-note" class="hint" hidden data-i18n="cursorNote"></p>
       <section id="viewer" hidden data-label="example">
         <div class="field-head">
           <button id="collapse" class="quiet" data-i18n="back"></button>
@@ -89,35 +93,63 @@
         <div class="format-row">
           <button data-goto="screen"><span id="format-label"></span><span id="format-summary"></span></button>
           <button id="quick-format" hidden></button>
+          <button class="fullscreen" id="quick-fullscreen" hidden></button>
         </div>
-        <button data-goto="performance"><span data-i18n="frameRate"></span><span id="speed-summary"></span></button>
+        <div class="processing-row">
+          <button data-goto="performance"><span id="speed-label"></span><span id="speed-summary"></span></button>
+          <span class="choice"><select id="quick-backend" data-label="processing" disabled></select></span>
+        </div>
       </div>
     </section>
     <section id="screen" role="tabpanel" aria-labelledby="tab-screen" hidden>
-      <h2 data-i18n="format"></h2>
+      <div id="framing" hidden>
+        <h2 id="frame-heading" data-i18n="framing"></h2>
+        <div class="frames" role="group" aria-labelledby="frame-heading" aria-describedby="frame-help frame-cursor">
+          <button data-frame="native" disabled><span></span></button>
+          <button data-frame="fit43" disabled><span></span></button>
+          <button data-frame="crop43" disabled><span></span></button>
+        </div>
+        <p id="frame-help"></p>
+        <p class="hint" id="frame-cursor" data-i18n="frameCursor"></p>
+      </div>
+      <details id="scaling">
+        <summary data-i18n="scaling"></summary>
+        <div id="geometry"></div>
+      </details>
+      <h2 id="window-heading" data-i18n="window"></h2>
       <button id="format-tip" data-goto="game" data-i18n="pickGame" hidden></button>
       <p id="format-status"></p>
-      <p class="hint" id="window-help" data-i18n="windowHelp"></p>
+      <p class="hint" id="window-help"></p>
       <div class="actions format-actions">
         <button id="window43" data-action="model:format:window" data-i18n="window43"></button>
+        <button class="fullscreen" id="fullscreen" aria-describedby="window-help" hidden></button>
         <button id="original" data-action="model:format:off" data-i18n="original"></button>
       </div>
+      <p id="capture-settings" class="hint" hidden data-i18n="captureRequired"></p>
       <details>
         <summary data-i18n="windowsResolution"></summary>
         <p data-i18n="systemHelp"></p>
         <button data-action="model:format:system" id="system43" data-i18n="system43"></button>
       </details>
-      <details>
-        <summary data-i18n="scaling"></summary>
-        <div id="geometry"></div>
-      </details>
-      <p class="hint" data-i18n="fullscreenHelp"></p>
     </section>
     <section id="performance" role="tabpanel" aria-labelledby="tab-performance" hidden>
       <label for="backend" data-i18n="processing"></label>
       <span class="choice"><select id="backend" aria-describedby="backend-status" disabled></select></span>
       <p id="backend-status" class="hint"></p>
-      <div class="readout">
+      <button id="pick-for-capture" data-goto="game" data-i18n="pinWindow" hidden></button>
+      <div id="addon-info" hidden>
+        <p class="risk" data-i18n="addonRisk"></p>
+        <details id="addon-guide">
+          <summary data-i18n="addonHelp"></summary>
+          <ol>
+            <li data-i18n="install"></li>
+            <li data-i18n="addon"></li>
+            <li data-i18n="startGame"></li>
+          </ol>
+          <p class="hint" data-i18n="addonExisting"></p>
+        </details>
+      </div>
+      <div class="readout" id="readout">
         <div id="rate-status"></div>
         <dl class="rates">
           <div><dt data-i18n="newFrames"></dt><dd id="fresh-fps">—</dd></div>
@@ -127,7 +159,7 @@
         <p id="gaps"></p>
         <p id="rate-note"></p>
       </div>
-      <p class="hint" data-i18n="rates"></p>
+      <p id="rate-help" class="hint" data-i18n="rates"></p>
       <details id="timing" hidden>
         <summary data-i18n="timing"></summary>
         <dl class="stages">

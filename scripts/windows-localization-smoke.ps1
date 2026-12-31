@@ -188,7 +188,7 @@ public static class LumaLocaleCardProbe {
 '@
  }
  $config=@'
-{"version":1,"mode":"overlay","enabled":false,"target":{"kind":"window","monitor":0,"window_title":"__LumaTape isolated locale test__"},"capture":{"transfer":"gpu"},"preset":"Subtle CRT","shader":{"id":"","params":[0,0,0,0,0,0,0,0]},"effects":{"intensity":1,"crt":{"scanlines":0.12,"mask":0.04,"bloom":0.06,"softness":0.08,"vignette":0.1,"curvature":0},"vhs":{"chroma_bleed":0,"noise":0,"jitter":0,"tracking":0},"noise_seed":1,"freeze_noise":false},"screen":{"shape":"flat","corner_radius":0.04,"curvature":0.18,"glass":0.15},"aspect":{"enabled":false,"method":"mask","scale":"fit","source_dar":0},"input_mode":"mouse-exact","hotkeys":{"toggle":"Ctrl+Shift+9","emergency":"Ctrl+Shift+0"}}
+{"version":1,"mode":"overlay","auto_window":false,"enabled":false,"target":{"kind":"window","monitor":0,"window_title":"__LumaTape isolated locale test__"},"capture":{"transfer":"gpu"},"preset":"Subtle CRT","shader":{"id":"","params":[0,0,0,0,0,0,0,0]},"effects":{"intensity":1,"crt":{"scanlines":0.12,"mask":0.04,"bloom":0.06,"softness":0.08,"vignette":0.1,"curvature":0},"vhs":{"chroma_bleed":0,"noise":0,"jitter":0,"tracking":0},"noise_seed":1,"freeze_noise":false},"screen":{"shape":"flat","corner_radius":0.04,"curvature":0.18,"glass":0.15},"aspect":{"enabled":false,"method":"mask","scale":"fit","source_dar":0},"input_mode":"mouse-exact","hotkeys":{"toggle":"Ctrl+Shift+9","emergency":"Ctrl+Shift+0"}}
 '@
  foreach($language in @('ru','en')){
   if(@(Get-CimInstance Win32_Process|Where-Object{$_.Name -in @('lumatape.exe','lumatape-engine.exe')}).Count){throw 'Another host/engine appeared; refusing to launch a second instance'}

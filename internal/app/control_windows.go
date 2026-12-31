@@ -34,10 +34,20 @@ func ipcBounds(r geometry.Rect) controlBounds { return controlBounds{r.X, r.Y, r
 func (a *application) availableWindows() []win32.Window {
 	all := win32.Windows()
 	filtered := all[:0]
+	listed := false
 	for _, w := range all {
 		if a.controllerPID == 0 || w.PID != a.controllerPID {
 			filtered = append(filtered, w)
+			listed = listed || w.Handle == a.target.Handle
 		}
+	}
+	// Keep the verified automatic source selectable after opening settings,
+	// including when the game never set a title. Do not list unrelated
+	// untitled tool windows or use a generated label for startup lookup.
+	if !listed && a.controllerPID != 0 && a.target.PID != a.controllerPID &&
+		a.target.Title != "" && win32.SameProcess(a.target.Handle, a.target.PID) &&
+		win32.Visible(a.target.Handle) && win32.CaptureSourceAllowed(a.target.Handle) {
+		filtered = append(filtered, a.target)
 	}
 	return filtered
 }
@@ -168,6 +178,29 @@ func (a *application) executeControl(r control.Request) {
 		if noPayload() {
 			a.control.Reply(r.ID, a.controlSources(), nil)
 		}
+	case "resume_auto":
+		var payload struct {
+			Sequence *uint64 `json:"expected_emergency_sequence"`
+		}
+		if err := control.DecodePayload(r.Payload, &payload); err != nil {
+			replyError("invalid_payload", err, nil)
+			return
+		}
+		if err := a.emergencyBarrier.check(payload.Sequence); err != nil {
+			replyError("stale_emergency_sequence", err, a.controlSnapshot())
+			return
+		}
+		if !a.canResumeAutomatic() {
+			replyError("stale_config", errors.New(locale.Text("Режим или окно изменились. Обновите состояние и повторите действие.", "The mode or selected window changed. Refresh and try again.")), a.controlSnapshot())
+			return
+		}
+		a.automatic = automaticWindow{}
+		a.suspended = false
+		a.target = win32.Window{}
+		a.cfg = withoutAutomaticTarget(a.cfg)
+		a.lastError = ""
+		a.waitForActiveWindow()
+		a.controlMutationReply(r.ID, nil)
 	case "diagnostics":
 		if noPayload() {
 			a.control.Reply(r.ID, json.RawMessage(a.settingsDiagnostic()), nil)
@@ -223,7 +256,19 @@ func (a *application) executeControl(r control.Request) {
 				replyError("validation", errors.New(locale.Text("источник-окно требует target.kind=window", "window source requires target.kind=window")), a.controlSnapshot())
 				return
 			}
+			if len(p.ExpectedConfig) != 0 && staleAutomaticSource(a.cfg, next, w.Handle != a.target.Handle || w.PID != a.target.PID) {
+				replyError("stale_config", errors.New(locale.Text("Активное окно изменилось. Повторите действие.", "The active window changed. Try again.")), a.controlSnapshot())
+				return
+			}
 			selected = []win32.Window{w}
+		}
+		if p.FullscreenWindow != nil {
+			if len(selected) != 1 || next != a.cfg || selected[0].Handle != a.target.Handle || selected[0].PID != a.target.PID {
+				replyError("stale_config", errors.New(locale.Text("Выбор игры изменился. Выберите окно ещё раз.", "The selected game changed. Reselect the window.")), a.controlSnapshot())
+				return
+			}
+			a.controlMutationReply(r.ID, a.setFullscreenWindow(*p.FullscreenWindow))
+			return
 		}
 		a.controlMutationReply(r.ID, a.applyPreferences(next, true, true, selected, p.ReapplyWindowFormat))
 	case "shaders", "shader_import", "shader_source":
@@ -243,7 +288,16 @@ func (a *application) executeControl(r control.Request) {
 			return
 		}
 		a.controlMutationReply(r.ID, a.confirmDisplay(confirmation))
-	case "toggle", "disable", "emergency", "restore", "reload":
+	case "emergency":
+		var payload struct {
+			SessionOnly bool `json:"session_only"`
+		}
+		if err := control.DecodePayload(r.Payload, &payload); err != nil {
+			replyError("invalid_payload", err, nil)
+			return
+		}
+		a.controlMutationReply(r.ID, a.stopFilter(payload.SessionOnly))
+	case "toggle", "disable", "restore", "reload":
 		if !noPayload() {
 			return
 		}
@@ -257,8 +311,6 @@ func (a *application) executeControl(r control.Request) {
 			}
 		case "disable":
 			err = a.disableFilter()
-		case "emergency":
-			err = a.emergency()
 		case "restore":
 			err = a.stopAndRestore()
 			err = errors.Join(err, a.save())

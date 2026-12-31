@@ -24,3 +24,30 @@ func startWithDeadline(start func() error, timeout time.Duration, abort func(), 
 		return errStartupTimeout
 	}
 }
+
+// Capture is a deliberate action in this helper, just as it is in Settings.
+// The only dynamic value here comes from validated capture-health options.
+func captureChoice(transfer string) map[string]any {
+	return map[string]any{"transfer": transfer, "allow_window_capture": transfer == "auto" || transfer == "gpu" || transfer == "compatibility"}
+}
+
+func captureSelected(cfg map[string]any, transfer string) bool {
+	capture, ok := cfg["capture"].(map[string]any)
+	return ok && cfg["mode"] == "full" && capture["transfer"] == transfer && capture["allow_window_capture"] == true
+}
+
+func idleProfile(testCase string) map[string]any {
+	// Both Parallels fixtures verify the GPU preflight result before
+	// their first Apply. The other cases opt in only during execution.
+	mode, capture := "full", captureChoice("direct")
+	switch testCase {
+	case "capabilities", "shaders":
+		capture = captureChoice("auto")
+	case "borderless":
+		mode, capture = "overlay", map[string]any{"transfer": "gpu", "allow_window_capture": false}
+	}
+	return map[string]any{
+		"enabled": false, "auto_window": false, "mode": mode,
+		"target": map[string]any{"kind": "window"}, "capture": capture,
+	}
+}

@@ -82,7 +82,7 @@ func (a *application) menu() []win32.MenuItem {
 		state = locale.Text("Возобновить оверлей", "Resume overlay")
 	}
 	items := []win32.MenuItem{
-		{Label: "LumaTape · SDR · windowed / borderless", Disabled: true},
+		{Label: "LumaTape · windowed / borderless", Disabled: true},
 		{ID: cmdToggle, Label: state + "\t" + a.cfg.Hotkeys.Toggle, Checked: a.cfg.Enabled && !a.suspended},
 		{ID: cmdEmergency, Label: locale.Text("Аварийно отключить и восстановить\t", "Emergency disable and restore\t") + a.cfg.Hotkeys.Emergency},
 		{},
@@ -126,7 +126,8 @@ func (a *application) menu() []win32.MenuItem {
 	return items
 }
 
-func (a *application) command(id int) {
+func (a *application) command(id int) { a.commandFrom(id, win32.Window{}) }
+func (a *application) commandFrom(id int, origin win32.Window) {
 	if id == 0 {
 		return
 	}
@@ -160,7 +161,17 @@ func (a *application) command(id int) {
 	default:
 		switch id {
 		case cmdToggle:
-			next, err = a.toggleDraft()
+			if origin.Handle != 0 && a.mayPickForeground() {
+				var game win32.Window
+				game, err = a.hotkeyWindow(origin)
+				if err == nil {
+					selected = []win32.Window{game}
+					next.Target = config.Target{Kind: "window", WindowTitle: game.Title}
+					next, err = toggleDraft(next, true, true, true)
+				}
+			} else {
+				next, err = a.toggleDraft()
+			}
 			apply = err == nil
 		case cmdEmergency:
 			a.emergency()
@@ -230,7 +241,11 @@ func (a *application) command(id int) {
 		}
 	}
 	if apply {
-		err = a.ApplyDraft(next, selected...)
+		if origin.Handle != 0 && len(selected) != 0 {
+			err = a.applyWithOrigin(next, true, true, selected, false, origin, automaticSource{})
+		} else {
+			err = a.ApplyDraft(next, selected...)
+		}
 	}
 	if err != nil {
 		a.lastError = err.Error()
@@ -251,9 +266,21 @@ func (a *application) command(id int) {
 }
 
 func (a *application) reload() error {
-	next, err := config.Load(a.configPath)
+	load := config.LoadExisting
+	if a.controllerPID != 0 {
+		load = config.LoadDesktop
+	}
+	next, err := load(a.configPath)
 	if err != nil {
 		return err
+	}
+	if a.controllerPID != 0 && next.AutoWindow && !(next.Target.Kind == "monitor" && next.Enabled) {
+		// An automatic profile stores neither a title nor running state.
+		// A reload must preserve the live source and an ordinary session Off.
+		next = desktopStartup(next, true)
+		if a.cfg.Target.Kind == "window" {
+			next.Target, next.Enabled = a.cfg.Target, a.cfg.Enabled
+		}
 	}
 	return a.applyPreferences(next, false, false, nil, false)
 }

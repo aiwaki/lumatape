@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/aiwaki/lumatape/internal/config"
+	"github.com/aiwaki/lumatape/internal/geometry"
 	"github.com/aiwaki/lumatape/internal/platform/capture"
 	"github.com/aiwaki/lumatape/internal/platform/win32"
 )
@@ -102,5 +103,124 @@ func TestUnavailableGPUActivationFromSavedProfileRejectsBeforeCommit(t *testing.
 				t.Fatal("failed same-profile activation changed preferences/native ownership")
 			}
 		})
+	}
+}
+
+func TestMinimizedSelectionStillNeedsCaptureBridge(t *testing.T) {
+	c := config.Default()
+	c.Mode = "full"
+	a := application{captureError: errors.New("DLL missing")}
+	for _, kind := range []string{config.TransferGPU, config.TransferAuto, config.TransferCompatibility} {
+		c.Capture.Transfer = kind
+		if err := a.captureBridgeReady(c); err == nil {
+			t.Fatalf("missing DLL accepted for %s", kind)
+		}
+	}
+	a.library = &capture.Library{} // legacy bridge without compatibility methods
+	if err := a.captureBridgeReady(c); err == nil {
+		t.Fatal("legacy DLL accepted for CPU")
+	}
+	c.Capture.Transfer = config.TransferAuto
+	a.gpuCapability = CapabilityStatus{State: "unavailable", Code: "gpu_interop_unavailable"}
+	if err := a.captureBridgeReady(c); err == nil {
+		t.Fatal("unavailable GPU with no CPU fallback accepted")
+	}
+}
+
+func TestDirectWindowsCaptureGuardAndFailedSwitch(t *testing.T) {
+	current := config.Default()
+	current.Target = config.Target{Kind: "window", WindowTitle: "owned game"}
+	current.Mode, current.Capture.Transfer = "full", config.TransferDirect
+	a := &application{cfg: current, controllerPID: 77, directory: t.TempDir(), target: win32.Window{Handle: 123, PID: 456}}
+	a.direct = directSession{ticket: 0x4b5, generation: 0x400, directEndpoint: directEndpoint{keys: dx9Keys, target: 123, host: 7}}
+	session := a.direct
+	// A fake active command and no tray make any touch of presentation
+	// before rejecting the switch a hard failure, even in a headless test.
+	if err := a.capturePreflight(current); err != nil {
+		t.Fatal(err)
+	}
+	for _, transfer := range []string{config.TransferDirect, config.TransferAuto, config.TransferGPU, config.TransferCompatibility} {
+		next := current
+		next.Capture.Transfer = transfer
+		if candidate, err := a.openCandidate(next, a.target); err == nil || candidate != nil {
+			t.Errorf("opened unapproved capture %s", transfer)
+		}
+		if transfer != config.TransferDirect && a.ApplyDraft(next) == nil {
+			t.Fatalf("unapproved transfer %s committed", transfer)
+		}
+		if a.captureError != nil || a.library != nil || a.direct != session || a.cfg != current {
+			t.Fatalf("unapproved transfer %s loaded bridge or changed active session", transfer)
+		}
+	}
+	for _, transfer := range []string{config.TransferAuto, config.TransferGPU, config.TransferCompatibility} {
+		next := current
+		next.Capture = config.CaptureSettings{Transfer: transfer, AllowWindowCapture: true}
+		if err := a.ApplyDraft(next); err == nil || a.captureError == nil {
+			t.Fatalf("capture transition did not validate missing DLL for %s: %v", transfer, err)
+		}
+		if a.direct != session || a.cfg != current || a.quit || a.suspended || a.unsaved {
+			t.Fatalf("failed %s switch disabled direct presentation", transfer)
+		}
+	}
+}
+
+func TestDirectConvexDoesNotStartProjectedPointer(t *testing.T) {
+	c := config.Default()
+	c.Target = config.Target{Kind: "window", WindowTitle: "game"}
+	c.Mode, c.Capture.Transfer, c.AutoWindow = "full", config.TransferDirect, true
+	c.Screen.Shape, c.InputMode = config.ShapeConvex, "keyboard-gamepad"
+	c.Aspect.SourceDAR, c.Aspect.Scale = 4.0/3, geometry.Crop
+	a := &application{cfg: c, controllerPID: 77, directory: t.TempDir()}
+	if err := a.capturePreflight(c); err != nil {
+		t.Fatal(err)
+	}
+	p := presentation{Bounds: geometry.Rect{W: 3440, H: 1440}}
+	if err := a.prepareProjectedPointer(p, p.Bounds.Size()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.updateProjectedPointer(p, p.Bounds.Size(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ensureProjectedPointer(); err == nil {
+		t.Fatal("worker startup accepted in-game mode")
+	}
+	if err := a.frame(); err != nil || a.phase != "waiting-source" {
+		t.Fatalf("unexpected missing source behavior: %q %v", a.phase, err)
+	}
+	if a.pointerSession != nil || a.pointerFailure != nil || a.pointerEngaged || a.captureError != nil || a.library != nil || a.capture != nil || a.visible {
+		t.Fatal("direct scene started the cursor worker, capture or overlay")
+	}
+}
+
+func TestDirectWaitingAndRejectionNeverLoadCapture(t *testing.T) {
+	c := config.Default()
+	c.Mode, c.Capture.Transfer, c.Target.Kind, c.Enabled = "full", config.TransferDirect, "window", false
+	a := &application{cfg: c, controllerPID: 77, directory: t.TempDir()}
+	if err := a.frame(); err != nil {
+		t.Fatal(err)
+	}
+	if _, got := a.automaticCandidate(0); got.handle != 0 {
+		t.Fatal("unregistered game was selected")
+	}
+	c.Shader.ID = "absent"
+	if shader, owns, err := a.prepareLiveShader(c); shader != nil || owns || err != nil {
+		t.Fatal("dormant shader was loaded for direct presentation")
+	}
+	for _, key := range []*directKeys{dx9Keys, dx11Keys, dx12Keys, vulkanKeys, openGLKeys} {
+		for _, reason := range []string{"timeout", "error", "windowed-incompatible"} {
+			ep := directEndpoint{keys: key, host: 7, target: 1}
+			a.rejectDirect(ep, reason)
+			s := a.RuntimeStatus()
+			if s.Phase != "waiting-source" || s.Backend != "" || s.EffectActive || s.Reason == "" || s.LastError != "" || a.direct.observe(ep) {
+				t.Fatalf("wrong direct refusal state %s/%s: %+v", key.api, reason, s)
+			}
+			ep.host++
+			if !a.direct.observe(ep) {
+				t.Fatalf("replacement host ignored after %s", reason)
+			}
+		}
+	}
+	if a.captureError != nil || a.library != nil || a.capture != nil || a.suspended {
+		t.Fatal("direct waiting or refusal entered window capture or suspended")
 	}
 }

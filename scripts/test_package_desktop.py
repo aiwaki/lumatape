@@ -77,6 +77,9 @@ class DesktopPackageTests(unittest.TestCase):
         return json.loads(output.getvalue())
 
     def capture_pe(self, exports):
+        return self.dll_pe('input/engine/lumatape_capture.dll', exports)
+
+    def dll_pe(self, path, exports):
         names = sorted(exports)
         pe = bytearray(2048)
         pe[:2] = b'MZ'
@@ -84,6 +87,7 @@ class DesktopPackageTests(unittest.TestCase):
         pe[128:132] = b'PE\0\0'
         struct.pack_into('<HH', pe, 132, 0x8664, 1)
         struct.pack_into('<H', pe, 148, 240)
+        struct.pack_into('<H', pe, 150, 0x2000)
         struct.pack_into('<H', pe, 152, 0x20b)
         struct.pack_into('<I', pe, 152+60, 512)
         struct.pack_into('<I', pe, 152+108, 16)
@@ -98,7 +102,131 @@ class DesktopPackageTests(unittest.TestCase):
             encoded = name.encode('ascii') + b'\0'
             pe[text:text+len(encoded)] = encoded
             text += len(encoded)
-        return self.write('input/engine/lumatape_capture.dll', pe)
+        return self.write(path, pe)
+
+    def test_optional_direct_card_is_verified_and_only_staged_on_request(self):
+        for api in ('d3d11', 'd3d12', 'api'):
+            with self.subTest(api=api):
+                card = self.write('input/card.exe', self.shell.read_bytes())
+                field = f'{api}_testcard'
+                setattr(self.args, field, card)
+                archive = Path(self.run_package()['archive'])
+                name = f'{archive.stem}/tools/lumatape_{field}.exe'
+                with zipfile.ZipFile(archive) as z:
+                    self.assertEqual(z.read(name), card.read_bytes())
+                    self.assertTrue(json.loads(z.read(f'{archive.stem}/BUILD-STATUS.json'))[field])
+                card.write_bytes(b'broken')
+                with self.assertRaisesRegex(ValueError, 'Invalid PE'):
+                    self.run_package()
+                setattr(self.args, field, None)
+                with zipfile.ZipFile(self.run_package()['archive']) as z:
+                    self.assertNotIn(name, z.namelist())
+
+    def test_optional_addon_is_verified_and_does_not_bundle_a_runtime(self):
+        source = Path(__file__).resolve().parents[1]
+        notice = 'ReShade-SDK-LICENSE.md'
+        for name in ['native/addon/README.md', 'native/addon/README.en.md', 'third_party/' + notice]:
+            self.write(name, (source / name).read_bytes())
+        for guide in ['README.md', 'README.en.md']:
+            self.write('docs/'+guide, (source/'docs'/guide).read_bytes())
+        self.write('input/ReShade64.dll', b'never ship')
+        exports = ['AddonInit', 'AddonUninit', 'NAME', 'DESCRIPTION']
+        self.args.addon = self.dll_pe('input/LumaTape.addon64', exports)
+        path = Path(self.run_package()['archive'])
+        good = path.read_bytes()
+        prefix = path.stem + '/'
+        with zipfile.ZipFile(path) as z:
+            self.assertTrue(json.loads(z.read(prefix+'BUILD-STATUS.json'))['reshade_addon'])
+            self.assertEqual(z.read(prefix+'add-ons/LumaTape.addon64'), self.args.addon.read_bytes())
+            for guide in ['README.md', 'README.en.md']:
+                self.assertEqual(z.read(prefix+'add-ons/'+guide), (source/'native/addon'/guide).read_bytes())
+                self.assertIn(f'](../add-ons/{guide})'.encode(), z.read(prefix+'docs/'+guide))
+            self.assertEqual(z.read(prefix+'licenses/native/'+notice), (source/'third_party'/notice).read_bytes())
+            self.assertFalse(any(f.endswith('ReShade64.dll') for f in z.namelist()))
+        self.write('third_party/'+notice, b'wrong')
+        with self.assertRaisesRegex(ValueError, 'ReShade SDK license'):
+            self.run_package()
+        self.args.addon = self.dll_pe('input/bad.addon64', exports[1:])
+        with self.assertRaisesRegex(ValueError, 'AddonInit'):
+            self.run_package()
+        self.assertEqual(path.read_bytes(), good)
+        self.args.addon = None
+        with zipfile.ZipFile(self.run_package()['archive']) as z:
+            self.assertFalse(json.loads(z.read(prefix+'BUILD-STATUS.json'))['reshade_addon'])
+            self.assertFalse(any('/add-ons/' in f or f.endswith(notice) for f in z.namelist()))
+
+    def vulkan_inputs(self):
+        # Exercise the actual manifest and pinned upstream license texts.
+        source = Path(__file__).resolve().parents[1]
+        for name in ['native/vulkan/VkLayer_lumatape.json',
+                     'third_party/Vulkan-Headers-LICENSE.md', 'third_party/Vulkan-Headers-Apache-2.0.txt']:
+            self.write(name, (source / name).read_bytes())
+        self.write('input/vulkan-1.dll', b'loader must never ship')
+        self.write('input/VkLayer_lumatape.json', b'stale build input')
+        self.args.vulkan_layer = self.dll_pe('input/layer.dll', ['vkNegotiateLoaderLayerInterfaceVersion'])
+        self.args.vulkan_testcard = self.write('input/scene.exe', self.shell.read_bytes())
+
+    def test_vulkan_layer_and_card_are_optional_and_reproducible(self):
+        self.vulkan_inputs()
+        layer, card = self.args.vulkan_layer, self.args.vulkan_testcard
+        for dll, exe in [(layer, card), (layer, None), (None, card), (None, None)]:
+            with self.subTest(layer=bool(dll), card=bool(exe)):
+                self.args.vulkan_layer = dll
+                self.args.vulkan_testcard = exe
+                result = self.run_package()
+                self.assertEqual(self.run_package()['sha256'], result['sha256'])
+                archive = Path(result['archive'])
+                prefix = archive.stem + '/'
+                files = {}
+                if dll:
+                    files['engine/vulkan/lumatape_vulkan.dll'] = dll
+                    files['engine/vulkan/VkLayer_lumatape.json'] = self.root / 'native/vulkan/VkLayer_lumatape.json'
+                if exe:
+                    files['tools/lumatape_vulkan_testcard.exe'] = exe
+                if dll or exe:
+                    for name in ('Vulkan-Headers-LICENSE.md', 'Vulkan-Headers-Apache-2.0.txt'):
+                        files['licenses/native/' + name] = self.root / 'third_party' / name
+                with zipfile.ZipFile(archive) as z:
+                    actual = {name[len(prefix):] for name in z.namelist() if 'vulkan' in name.lower()}
+                    self.assertEqual(actual, set(files))
+                    status = json.loads(z.read(prefix + 'BUILD-STATUS.json'))
+                    self.assertEqual(status['vulkan_layer'], bool(dll))
+                    self.assertEqual(status['vulkan_testcard'], bool(exe))
+                    self.assertEqual('Vulkan' in status['backend'], bool(dll))
+                    records = {r['name']: r['sha256'] for r in json.loads(z.read(prefix + 'SOURCE-FILES.json'))}
+                    for name, path in files.items():
+                        self.assertEqual(z.read(prefix + name), path.read_bytes())
+                        self.assertEqual(records[name], hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def test_invalid_vulkan_inputs_keep_previous_archive(self):
+        self.vulkan_inputs()
+        archive = Path(self.run_package()['archive'])
+        original = archive.read_bytes()
+        manifest = self.root / 'native/vulkan/VkLayer_lumatape.json'
+        invalid = json.loads(manifest.read_bytes())
+        invalid['layer']['library_path'] = r'..\unexpected.dll'
+        x86 = bytearray(self.args.vulkan_layer.read_bytes())
+        struct.pack_into('<H', x86, 132, 0x014c)
+        for path, broken, error in [
+                (self.args.vulkan_layer, x86, 'Windows x64'),
+                (self.args.vulkan_layer, self.shell.read_bytes(), 'Expected DLL'),
+                (self.args.vulkan_layer, (self.args.engine/'lumatape_capture.dll').read_bytes(), 'vkNegotiate'),
+                (self.args.vulkan_testcard, self.args.vulkan_layer.read_bytes(), 'Expected EXE'),
+                (self.args.vulkan_testcard, b'broken', 'Invalid PE'),
+                (manifest, json.dumps(invalid).encode(), 'Vulkan layer manifest'),
+                (self.root/'third_party/Vulkan-Headers-LICENSE.md', b'broken', 'license checksum')]:
+            with self.subTest(path=path, error=error):
+                stored = path.read_bytes()
+                path.write_bytes(broken)
+                try:
+                    with self.assertRaisesRegex(ValueError, error):
+                        self.run_package()
+                    self.assertEqual(archive.read_bytes(), original)
+                finally:
+                    path.write_bytes(stored)
+        self.args.vulkan_layer = archive.with_suffix('') / 'engine/vulkan/lumatape_vulkan.dll'
+        with self.assertRaisesRegex(ValueError, 'overlap'):
+            self.run_package()
 
     def test_channel_metadata_matches_explicit_build_input_in_archive_and_manifest(self):
         for channel in ['unconfigured', 'configured']:
@@ -211,6 +339,16 @@ class DesktopPackageTests(unittest.TestCase):
         self.assertEqual(previous, archive.read_bytes())
         self.assertFalse(list(archive.parent.glob('.desktop-*')))
 
+    def test_partial_hdr_bridge_cannot_replace_package(self):
+        archive = Path(self.run_package()['archive'])
+        previous = archive.read_bytes()
+        for symbol in ('vhs_capture_open_color', 'vhs_capture_begin_hdr', 'vhs_capture_present_hdr'):
+            with self.subTest(symbol=symbol):
+                self.capture_pe(package_desktop.CAPTURE_EXPORTS - {symbol})
+                with self.assertRaisesRegex(ValueError, 'required package ABI.*' + symbol):
+                    self.run_package()
+                self.assertEqual(previous, archive.read_bytes())
+
     def test_native_input_without_gpu_interval_cannot_replace_package(self):
         archive = Path(self.run_package()['archive'])
         previous = archive.read_bytes()
@@ -229,6 +367,38 @@ class DesktopPackageTests(unittest.TestCase):
             self.run_package()
         self.assertEqual(previous, archive.read_bytes())
         self.assertFalse(list(archive.parent.glob('.desktop-*')))
+
+    def test_installer_and_portable_ship_identical_game_modules(self):
+        source = Path(__file__).resolve().parents[1]
+        self.vulkan_inputs()
+        self.args.vulkan_testcard = None
+        self.args.addon = self.dll_pe('input/LumaTape.addon64',
+                                      ['AddonInit', 'AddonUninit', 'NAME', 'DESCRIPTION'])
+        for name in ['native/addon/README.md', 'native/addon/README.en.md',
+                     'third_party/ReShade-SDK-LICENSE.md', 'docs/README.md', 'docs/README.en.md']:
+            self.write(name, (source / name).read_bytes())
+        self.write('desktop/src-tauri/resources/engine/lumatape_capture.dll',
+                   (self.args.engine/'lumatape_capture.dll').read_bytes())
+        support = self.root/'desktop/src-tauri/resources/support'
+        with patch.object(stage_installer, 'ROOT', self.root), patch.object(stage_installer, 'PACKAGE', package_desktop):
+            with contextlib.redirect_stdout(io.StringIO()):
+                stage_installer.stage(self.args.licenses, self.args.addon, self.args.vulkan_layer)
+            archive = Path(self.run_package()['archive'])
+            with zipfile.ZipFile(archive) as z:
+                files = {path.relative_to(support).as_posix(): path.read_bytes()
+                         for path in support.rglob('*') if path.is_file()}
+                excluded = {'lumatape.exe', 'BUILD-STATUS.json', 'SHA256SUMS.txt', 'SOURCE-FILES.json'}
+                excluded.update('engine/' + name for name in package_desktop.ENGINE)
+                expected = {name.split('/', 1)[1]: z.read(name) for name in z.namelist()
+                            if name.split('/', 1)[1] not in excluded}
+                self.assertIn('add-ons/LumaTape.addon64', files)
+                self.assertIn('engine/vulkan/lumatape_vulkan.dll', files)
+                self.assertEqual(files, expected)
+            self.args.vulkan_layer.write_bytes(b'broken')
+            with self.assertRaisesRegex(ValueError, 'Invalid PE'):
+                stage_installer.stage(self.args.licenses, self.args.addon, self.args.vulkan_layer)
+            self.assertEqual((support/'engine/vulkan/lumatape_vulkan.dll').read_bytes(),
+                             files['engine/vulkan/lumatape_vulkan.dll'])
 
     def test_installer_stage_rejects_old_capture_before_replacing_support(self):
         support = self.root/'desktop/src-tauri/resources/support'

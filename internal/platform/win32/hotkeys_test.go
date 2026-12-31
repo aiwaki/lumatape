@@ -2,6 +2,7 @@ package win32
 
 import (
 	"errors"
+	"slices"
 	"testing"
 )
 
@@ -44,5 +45,38 @@ func TestHotkeysTransactional(t *testing.T) {
 	}
 	if err := s.replace(a, a, reg, unreg); err == nil {
 		t.Fatal("equal commands")
+	}
+}
+
+func TestActionBatchStopWins(t *testing.T) {
+	for _, in := range [][]int{{EventToggle, EventToggle}, {EventMenu, EventSettings}, {EventSettings, EventToggle}} {
+		if !slices.Equal(ActionBatch(in), in) {
+			t.Fatalf("dropped ordinary commands %v", in)
+		}
+		for i := 0; i <= len(in); i++ {
+			batch := slices.Insert(slices.Clone(in), i, EventEmergency)
+			if !slices.Equal(ActionBatch(batch), []int{EventEmergency}) {
+				t.Fatalf("stop lost in %v", batch)
+			}
+			if !slices.Equal(ActionBatch(append(batch, EventQuit, EventToggle, EventEmergency)), []int{EventEmergency, EventQuit}) {
+				t.Fatalf("quit lost in %v", batch)
+			}
+			if !slices.Equal(ActionBatch(slices.Insert(slices.Clone(in), i, EventQuit)), []int{EventQuit}) {
+				t.Fatalf("quit lost in %v", in)
+			}
+		}
+	}
+}
+
+func TestSessionEndRestoresWithoutDisarmingNextLogin(t *testing.T) {
+	for _, test := range []struct{ events, want []int }{
+		{[]int{EventSessionEnd, EventToggle}, []int{EventSessionEnd}},
+		{[]int{EventToggle, EventQuit, EventSessionEnd}, []int{EventSessionEnd, EventQuit}},
+		{[]int{EventSessionEnd, EventEmergency}, []int{EventEmergency}},
+		{[]int{EventEmergency, EventSessionEnd, EventQuit}, []int{EventEmergency, EventQuit}},
+	} {
+		if got := ActionBatch(test.events); !slices.Equal(got, test.want) {
+			t.Fatalf("events %v: got %v, want %v", test.events, got, test.want)
+		}
 	}
 }

@@ -12,11 +12,13 @@ import (
 )
 
 type Library struct {
-	dll                           *syscall.DLL
-	open, acquire, release, close *syscall.Proc
-	openEx, stats                 *syscall.Proc
-	telemetry, intervalUS         *syscall.Proc
-	idleReuse                     *syscall.Proc
+	opened                          bool
+	dll                             *syscall.DLL
+	open, acquire, release, close   *syscall.Proc
+	openEx, stats                   *syscall.Proc
+	telemetry, intervalUS           *syscall.Proc
+	idleReuse                       *syscall.Proc
+	openColor, beginHDR, presentHDR *syscall.Proc
 }
 type Capture struct {
 	library     *Library
@@ -24,6 +26,7 @@ type Capture struct {
 	errorBuffer [2048]byte
 	transfer    Transfer
 	intervalUS  int32
+	whiteMilli  uint32
 }
 
 func Load(dir string) (*Library, error) {
@@ -59,6 +62,9 @@ func Load(dir string) (*Library, error) {
 	l.intervalUS, _ = dll.FindProc("vhs_capture_interval_us")
 	l.telemetry, _ = dll.FindProc("vhs_capture_get_telemetry_v1")
 	l.idleReuse, _ = dll.FindProc("vhs_capture_can_reuse_idle")
+	l.openColor, _ = dll.FindProc("vhs_capture_open_color")
+	l.beginHDR, _ = dll.FindProc("vhs_capture_begin_hdr")
+	l.presentHDR, _ = dll.FindProc("vhs_capture_present_hdr")
 	if l.telemetry != nil && unsafe.Sizeof(TelemetryV1{}) != 136 {
 		return nil, fmt.Errorf("unsupported capture telemetry layout")
 	}
@@ -66,12 +72,21 @@ func Load(dir string) (*Library, error) {
 	return l, nil
 }
 func (l *Library) SupportsCompatibility() bool {
-	return l != nil && l.openEx != nil && l.stats != nil
+	return l != nil && l.dll != nil && l.openEx != nil && l.stats != nil
 }
 
 func (l *Library) Open(hwnd uintptr, transfer Transfer) (*Capture, error) {
 	if !win32.CaptureSourceAllowed(hwnd) {
 		return nil, fmt.Errorf("capture source is unavailable or is a Windows/LumaTape helper window; select a game window")
+	}
+	return l.openAllowed(hwnd, transfer)
+}
+
+func (l *Library) openAllowed(hwnd uintptr, transfer Transfer) (*Capture, error) {
+	// Proc addresses outlive a call to DLL.Release in Go, but may point
+	// into an unmapped module. A closed owner cannot start a new session.
+	if l == nil || l.dll == nil {
+		return nil, fmt.Errorf("capture library is closed")
 	}
 	if transfer != TransferGPU && transfer != TransferCompatibility {
 		return nil, fmt.Errorf("unknown capture transfer %d", transfer)
@@ -79,9 +94,15 @@ func (l *Library) Open(hwnd uintptr, transfer Transfer) (*Capture, error) {
 	if transfer == TransferCompatibility && !l.SupportsCompatibility() {
 		return nil, fmt.Errorf("explicit CPU compatibility requires an updated lumatape_capture.dll with transfer statistics")
 	}
+	l.opened = true
 	c := &Capture{library: l, transfer: transfer}
 	var r uintptr
-	if transfer == TransferCompatibility {
+	// Negotiate FP16 only when the bridge can also display it. Old hosts and
+	// DLLs must never mistake linear scRGB for an encoded 8-bit texture.
+	if l.openColor != nil && l.beginHDR != nil && l.presentHDR != nil {
+		r, _, _ = l.openColor.Call(hwnd, uintptr(transfer), uintptr(unsafe.Pointer(&c.whiteMilli)),
+			uintptr(unsafe.Pointer(&c.handle)), uintptr(unsafe.Pointer(&c.errorBuffer[0])), uintptr(len(c.errorBuffer)))
+	} else if transfer == TransferCompatibility {
 		r, _, _ = l.openEx.Call(hwnd, uintptr(transfer), uintptr(unsafe.Pointer(&c.handle)), uintptr(unsafe.Pointer(&c.errorBuffer[0])), uintptr(len(c.errorBuffer)))
 	} else {
 		r, _, _ = l.open.Call(hwnd, uintptr(unsafe.Pointer(&c.handle)), uintptr(unsafe.Pointer(&c.errorBuffer[0])), uintptr(len(c.errorBuffer)))
@@ -105,6 +126,42 @@ func (l *Library) Open(hwnd uintptr, transfer Transfer) (*Capture, error) {
 func (c *Capture) CaptureIntervalUS() int32 { return c.intervalUS }
 
 func (c *Capture) Transfer() Transfer { return c.transfer }
+
+// HDRWhite is the linear scRGB value of Windows SDR white, or 0 for SDR.
+func (c *Capture) HDRWhite() float32 {
+	if c == nil {
+		return 0
+	}
+	return float32(c.whiteMilli) / 1000
+}
+
+func (c *Capture) BeginHDR(overlay uintptr, width, height int) error {
+	if c.HDRWhite() == 0 || c.handle == 0 || overlay == 0 || width < 1 || height < 1 {
+		return fmt.Errorf("invalid HDR render target")
+	}
+	r, _, _ := c.library.beginHDR.Call(c.handle, overlay, uintptr(width), uintptr(height),
+		uintptr(unsafe.Pointer(&c.errorBuffer[0])), uintptr(len(c.errorBuffer)))
+	if int32(r) != 1 {
+		return c.err("HDR draw")
+	}
+	return nil
+}
+
+func (c *Capture) PresentHDR(vsync bool) error {
+	if c.HDRWhite() == 0 || c.handle == 0 {
+		return fmt.Errorf("no HDR capture to present")
+	}
+	var sync uintptr
+	if vsync {
+		sync = 1
+	}
+	r, _, _ := c.library.presentHDR.Call(c.handle, sync,
+		uintptr(unsafe.Pointer(&c.errorBuffer[0])), uintptr(len(c.errorBuffer)))
+	if int32(r) != 1 {
+		return c.err("HDR present")
+	}
+	return nil
+}
 
 // CanReuseIdleFrame is deliberately optional. An old bridge cannot positively
 // validate an aged repeat, so the host retains its conservative age policy.
@@ -167,7 +224,7 @@ func (c *Capture) Acquire() (Frame, bool, error) {
 	if int32(r) < 0 {
 		return Frame{}, false, c.err("capture frame")
 	}
-	return f, int32(r) == 1, nil
+	return acquiredFrame(int32(r), f)
 }
 func (c *Capture) Release() error {
 	r, _, _ := c.library.release.Call(c.handle, uintptr(unsafe.Pointer(&c.errorBuffer[0])), uintptr(len(c.errorBuffer)))
@@ -188,7 +245,13 @@ func (c *Capture) Close() error {
 }
 func (l *Library) Close() {
 	if l != nil && l.dll != nil {
-		l.dll.Release()
+		// This library is loaded once per engine process. Closing WGC
+		// revokes Closed but cannot drain callbacks already dispatched by
+		// Windows. Keep their code mapped until process exit, even if an
+		// open failed after subscription. Capture.Close owns all sessions.
+		if !l.opened {
+			l.dll.Release()
+		}
 		l.dll = nil
 	}
 }

@@ -47,11 +47,16 @@ vec3 lumatape(vec2 uv) {
 | Name | Meaning |
 |---|---|
 | `uv` | Normalized image-area coordinates with the origin at the top left. The wrapper has already applied the CRT shape. |
-| `ltSample(uv)` | Game color in SDR sRGB; the application applies crop/source UV and clamps sampling to the edges. |
+| `ltSample(uv)` | Game color in sRGB (extended range for HDR). The application applies crop/source UV and clamps sampling to the edges. |
 | `ltResolution` | Physical size of the image area as `vec2`, not the entire monitor. |
 | `ltTime` | Seconds; 0 when frozen. |
 | `ltParams[8]` | v1 compatibility: parameters in `parameters` order; selecting an older file uses its `default` values. Unused slots are 0; with `parameters: []`, all eight are 0. |
 | Returned `vec3` | Processed RGB sRGB. The application calculates alpha, bypass, overall intensity and shape. |
+
+In HDR, `1.0` is the Windows SDR white level. Highlights can exceed it and
+wide-gamut colors can have negative components. Avoid `clamp(..., 0.0, 1.0)`
+to retain these values. Handle negative inputs before using `pow`. The wrapper
+converts your output back to linear scRGB.
 
 ABI v1 still accepts up to 8 parameters with unique readable names. Each needs
 finite `min < max`, a positive `step <= max-min` and a `default` within the range;

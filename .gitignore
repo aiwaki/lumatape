@@ -16,6 +16,7 @@ __pycache__/
 *.py[cod]
 /desktop/src-tauri/gen/
 /desktop/src-tauri/resources/support/
+/desktop/src-tauri/resources/support [0-9]*/
 /desktop/air-styles/
 /desktop/prototypes/
 /docs/CURRENT_STATE.md

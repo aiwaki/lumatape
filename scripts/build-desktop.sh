@@ -5,9 +5,19 @@ set -eu
 # Keep the default build within an 8 GB host; callers can explicitly override.
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 cd "$(dirname "$0")/.."
-native=${1:?Usage: scripts/build-desktop.sh /absolute/native-install [version] [output-directory]}
-version=${2:-0.3.6}
+native=${1:?Usage: scripts/build-desktop.sh /absolute/native-install [version] [output-directory] [path-to-LumaTape.addon64] [path-to-lumatape_vulkan.dll]}
+version=${2:-0.3.7}
 output=${3:-dist/lumatape-$version-windows-x64}
+addon=${4:-}
+vulkan_layer=${5:-}
+if [ -n "$vulkan_layer" ] && [ ! -f "$vulkan_layer" ]; then
+    echo "Missing Vulkan layer: $vulkan_layer" >&2
+    exit 1
+fi
+if [ -n "$addon" ] && [ ! -f "$addon" ]; then
+    echo "Missing LumaTape add-on: $addon" >&2
+    exit 1
+fi
 revision=${LUMATAPE_COMMIT:-working-tree}
 stamp=${LUMATAPE_BUILD_TIME:-unknown}
 update_channel=unconfigured
@@ -57,6 +67,9 @@ cp "$native"/licenses/* build/desktop-licenses/native/
 (cd desktop && npm ci --ignore-scripts --no-audit --no-fund)
 cargo fetch --manifest-path desktop/src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
 python3 desktop/scripts/licenses.py --output build/desktop-licenses/rust
-python3 scripts/stage-installer.py --licenses build/desktop-licenses
+set --
+if [ -n "$addon" ]; then set -- --addon "$addon"; fi
+if [ -n "$vulkan_layer" ]; then set -- "$@" --vulkan-layer "$vulkan_layer"; fi
+python3 scripts/stage-installer.py --licenses build/desktop-licenses "$@"
 (cd desktop && npm run tauri -- build --runner cargo-xwin --target x86_64-pc-windows-msvc --no-bundle -- --locked)
-python3 scripts/package-desktop.py --shell desktop/src-tauri/target/x86_64-pc-windows-msvc/release/lumatape.exe --engine "$stage" --licenses build/desktop-licenses --version "$version" --revision "$revision" --build-time "$stamp" --output "$output" --update-channel "$update_channel"
+python3 scripts/package-desktop.py --shell desktop/src-tauri/target/x86_64-pc-windows-msvc/release/lumatape.exe --engine "$stage" --licenses build/desktop-licenses --version "$version" --revision "$revision" --build-time "$stamp" --output "$output" --update-channel "$update_channel" "$@"

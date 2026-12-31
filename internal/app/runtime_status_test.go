@@ -16,9 +16,9 @@ func TestRequestedEffectDoesNotClaimPausedOrFailedPresentation(t *testing.T) {
 
 func TestIndependentlyHiddenSurfaceInvalidatesCachedPresentation(t *testing.T) {
 	for _, phase := range []string{"active", "bypass"} {
-		s := RuntimeStatus{Enabled: true, EffectiveIntensity: 1, Phase: phase, Backend: "full-gpu", FormatMethod: "mask", FormatActive: true}
+		s := RuntimeStatus{Enabled: true, EffectiveIntensity: 1, Phase: phase, Backend: "full-gpu", HDRWhite: 2.5, FormatMethod: "mask", FormatActive: true}
 		s.observePresentation(false, false)
-		if !s.Enabled || s.EffectActive || s.SurfaceVisible || s.Backend != "" || s.FormatActive || s.Phase != "waiting-frame" || s.Reason == "" {
+		if !s.Enabled || s.EffectActive || s.SurfaceVisible || s.Backend != "" || s.HDRWhite != 0 || s.FormatActive || s.Phase != "waiting-frame" || s.Reason == "" {
 			t.Fatalf("native hide retained cached output or erased user intent: %+v", s)
 		}
 	}
