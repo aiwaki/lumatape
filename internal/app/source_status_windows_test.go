@@ -60,6 +60,9 @@ func TestFormatAloneNeedsNoCaptureAndCannotPauseTheDisabledFilter(t *testing.T) 
 		cfg := config.Default()
 		cfg.Mode, cfg.Enabled, cfg.Target.Kind = "full", false, "window"
 		cfg.Aspect.Enabled, cfg.Aspect.Method = true, method
+		// A controlled Full profile must explicitly opt in to window capture.
+		// The mask still needs pixels even when the filter is disabled.
+		cfg.Capture.AllowWindowCapture = true
 		a := &application{cfg: cfg, controllerPID: pid, target: win32.Window{Handle: hwnd, PID: pid}}
 		want := "disabled"
 		if method == "mask" {
@@ -67,6 +70,13 @@ func TestFormatAloneNeedsNoCaptureAndCannotPauseTheDisabledFilter(t *testing.T) 
 		}
 		if err := a.frame(); err != nil || a.phase != want || a.visible || a.capture != nil || a.cfg != cfg {
 			t.Fatalf("%s with settings foreground: phase=%q, err=%v", method, a.phase, err)
+		}
+		if method == "mask" {
+			cfg.Capture.AllowWindowCapture = false
+			a.cfg = cfg
+			if err := a.frame(); err == nil || err.Error() != captureConsentError().Error() || a.visible || a.capture != nil || a.cfg != cfg {
+				t.Fatalf("mask without capture consent: phase=%q, err=%v", a.phase, err)
+			}
 		}
 		if method != "mask" {
 			a.controllerPID = 0
